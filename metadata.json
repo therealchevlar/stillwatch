@@ -1,0 +1,6 @@
+{
+  "name": "Stillwatch",
+  "description": "Private, on-device visual monitoring with multi-rule zones, tripwires, and optional AI event verification.",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

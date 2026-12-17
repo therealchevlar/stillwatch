@@ -1,15 +1,20 @@
 import { z } from "zod";
+import type { NextRequest } from "next/server";
+
 export const notificationSchema = z
   .object({
     id: z.uuid(),
     name: z.string().trim().min(1).max(100),
     count: z.number().int().min(0).max(100),
     channels: z
-      .array(z.enum(["email", "sms", "whatsapp"]))
+      .array(z.enum(["email", "sms", "whatsapp", "webhook"]))
       .min(1)
-      .max(3),
+      .max(4),
+    summary: z.string().trim().max(280).optional(),
+    webhookUrl: z.url().max(500).optional(),
   })
   .strict();
+
 export type NotificationJob = z.infer<typeof notificationSchema>;
 export type Channel = NotificationJob["channels"][number];
 export interface NotificationProvider {
@@ -29,6 +34,7 @@ export class InlineJobRunner implements JobRunner {
     }
   }
 }
+
 const envSchema = z.object({
   APP_ORIGIN: z.url().optional(),
   RESEND_API_KEY: z.string().min(10).optional(),
@@ -59,10 +65,12 @@ const envSchema = z.object({
     .string()
     .regex(/^HX[a-fA-F0-9]{32}$/)
     .optional(),
+  WEBHOOK_URL: z.url().optional(),
   UPSTASH_REDIS_REST_URL: z.url().optional(),
   UPSTASH_REDIS_REST_TOKEN: z.string().min(10).optional(),
   NOTIFICATION_MODE: z.enum(["live", "development"]).default("live"),
 });
+
 export function serverEnv() {
   const values = Object.fromEntries(
     Object.entries(process.env).filter(([, v]) => v !== ""),
@@ -70,6 +78,45 @@ export function serverEnv() {
   const result = envSchema.safeParse(values);
   return result.success ? result.data : null;
 }
+
+export function sameOrigin(request: NextRequest) {
+  const proto =
+    request.headers.get("x-forwarded-proto")?.split(",")[0].trim() ||
+    request.nextUrl.protocol.replace(":", "");
+  const host =
+    request.headers.get("x-forwarded-host")?.split(",")[0].trim() ||
+    request.headers.get("host");
+  const origin = serverEnv()?.APP_ORIGIN ?? `${proto}://${host}`;
+  return (
+    request.headers.get("origin") === origin &&
+    request.headers.get("sec-fetch-site") !== "cross-site"
+  );
+}
+
+export function validWebhookUrl(raw: string): boolean {
+  try {
+    const u = new URL(raw);
+    if (u.protocol !== "https:") return false;
+    const h = u.hostname.toLowerCase();
+    if (
+      h === "localhost" ||
+      h === "127.0.0.1" ||
+      h === "::1" ||
+      h.startsWith("10.") ||
+      h.startsWith("192.168.") ||
+      h.startsWith("169.254.") ||
+      /^172\.(1[6-9]|2\d|3[01])\./.test(h) ||
+      h.endsWith(".local") ||
+      h.endsWith(".internal")
+    ) {
+      return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export function configured() {
   const e = serverEnv();
   if (!e) return { email: false, sms: false, whatsapp: false };
@@ -97,6 +144,12 @@ export function configured() {
       ),
   };
 }
+
+export function webhookConfigured() {
+  const e = serverEnv();
+  return Boolean(e?.WEBHOOK_URL && validWebhookUrl(e.WEBHOOK_URL));
+}
+
 async function request(url: string, init: RequestInit, retry: boolean) {
   for (let attempt = 0; attempt < (retry ? 3 : 1); attempt++) {
     const response = await fetch(url, {
@@ -115,14 +168,17 @@ async function request(url: string, init: RequestInit, retry: boolean) {
     throw new Error("Provider rejected message");
   }
 }
+
 export class DevelopmentProvider implements NotificationProvider {
   async send() {
     return "development-only" as const;
   }
 }
+
 export class ResendProvider implements NotificationProvider {
   async send(job: NotificationJob) {
     const e = serverEnv()!;
+    const summaryLine = job.summary ? `\nAI Summary: ${job.summary}` : "";
     await request(
       "https://api.resend.com/emails",
       {
@@ -136,7 +192,7 @@ export class ResendProvider implements NotificationProvider {
           from: e.EMAIL_FROM,
           to: [e.EMAIL_TO],
           subject: "Stillwatch detection alert",
-          text: `Target: ${job.name}\nVisible count: ${job.count}\nThis is a probabilistic detection. Check your live monitor.`,
+          text: `Target: ${job.name}\nVisible count: ${job.count}${summaryLine}\nThis is a probabilistic detection. Check your live monitor.`,
         }),
       },
       true,
@@ -144,6 +200,7 @@ export class ResendProvider implements NotificationProvider {
     return "accepted" as const;
   }
 }
+
 export class TwilioProvider implements NotificationProvider {
   constructor(private channel: "sms" | "whatsapp") {}
   async send(job: NotificationJob) {
@@ -162,7 +219,7 @@ export class TwilioProvider implements NotificationProvider {
     } else
       body.set(
         "Body",
-        `Stillwatch: ${job.name}. ${job.count} in view. Check your monitor.`,
+        `Stillwatch: ${job.name}. ${job.count} in view.${job.summary ? ` ${job.summary}` : ""} Check your monitor.`,
       );
     // Twilio message creation lacks our Resend idempotency guarantee. Never
     // retry ambiguous timeouts automatically: that could duplicate paid messages.
@@ -181,13 +238,46 @@ export class TwilioProvider implements NotificationProvider {
     return "accepted" as const;
   }
 }
+
+export class WebhookProvider implements NotificationProvider {
+  async send(job: NotificationJob) {
+    const e = serverEnv();
+    const targetUrl = e?.WEBHOOK_URL || job.webhookUrl;
+    if (!targetUrl || !validWebhookUrl(targetUrl)) {
+      throw new Error("Invalid webhook destination");
+    }
+    const headline = `Stillwatch alert · ${job.name} (${job.count} in view)${job.summary ? ` — ${job.summary}` : ""}`;
+    await request(
+      targetUrl,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          content: headline,
+          text: headline,
+          stillwatch: {
+            id: job.id,
+            target: job.name,
+            count: job.count,
+            summary: job.summary,
+            timestamp: new Date().toISOString(),
+          },
+        }),
+      },
+      true,
+    );
+    return "accepted" as const;
+  }
+}
+
 export function provider(channel: Channel): NotificationProvider {
   if (serverEnv()?.NOTIFICATION_MODE === "development")
     return new DevelopmentProvider();
-  return channel === "email"
-    ? new ResendProvider()
-    : new TwilioProvider(channel);
+  if (channel === "email") return new ResendProvider();
+  if (channel === "webhook") return new WebhookProvider();
+  return new TwilioProvider(channel);
 }
+
 let bucket = { count: 0, expires: 0 };
 export async function allowed() {
   const e = serverEnv();

@@ -3,7 +3,7 @@
   "version": "1.0.0",
   "private": true,
   "scripts": {
-    "dev": "next dev --webpack",
+    "dev": "next dev --webpack -p 3000 -H 0.0.0.0",
     "build": "next build --webpack",
     "start": "node scripts/start.mjs",
     "lint": "eslint .",
@@ -16,6 +16,7 @@
   "dependencies": {
     "@fontsource/dm-sans": "^5.3.1",
     "@fontsource/manrope": "^5.3.2",
+    "@google/genai": "^3.11.1",
     "@tensorflow-models/coco-ssd": "^2.2.3",
     "@tensorflow-models/mobilenet": "^2.1.1",
     "@tensorflow/tfjs": "^4.22.0",

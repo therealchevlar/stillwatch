@@ -7,6 +7,67 @@ export type Appearance = {
   mean: number[];
   variance: number;
 };
+
+/** Compute a fast 64x48 grayscale downsample and return % of pixels that changed vs previous frame. */
+export function computeMotion(
+  image: { data: Uint8ClampedArray; width: number; height: number },
+  previous?: Uint8Array,
+): { gray: Uint8Array; percent: number; boxes: Box[] } {
+  const gw = 64,
+    gh = 48;
+  const gray = new Uint8Array(gw * gh);
+  let changed = 0;
+  const cellChanged = new Uint8Array(8 * 6);
+  for (let y = 0; y < gh; y++) {
+    const sy = Math.min(
+      image.height - 1,
+      Math.floor(((y + 0.5) * image.height) / gh),
+    );
+    for (let x = 0; x < gw; x++) {
+      const sx = Math.min(
+        image.width - 1,
+        Math.floor(((x + 0.5) * image.width) / gw),
+      );
+      const idx = (sy * image.width + sx) * 4;
+      const lum =
+        (image.data[idx] * 77 +
+          image.data[idx + 1] * 150 +
+          image.data[idx + 2] * 29) >>
+        8;
+      const gi = y * gw + x;
+      gray[gi] = lum;
+      if (previous && Math.abs(lum - previous[gi]) > 22) {
+        changed++;
+        const cx = Math.min(7, Math.floor((x * 8) / gw));
+        const cy = Math.min(5, Math.floor((y * 6) / gh));
+        cellChanged[cy * 8 + cx]++;
+      }
+    }
+  }
+  const boxes: Box[] = [];
+  if (previous) {
+    const cellW = image.width / 8;
+    const cellH = image.height / 6;
+    for (let cy = 0; cy < 6; cy++) {
+      for (let cx = 0; cx < 8; cx++) {
+        if (cellChanged[cy * 8 + cx] >= 8) {
+          boxes.push([
+            Math.max(0, (cx - 0.3) * cellW),
+            Math.max(0, (cy - 0.3) * cellH),
+            Math.min(image.width, cellW * 1.6),
+            Math.min(image.height, cellH * 1.6),
+          ]);
+        }
+      }
+    }
+  }
+  return {
+    gray,
+    percent: previous ? Math.round((changed / (gw * gh)) * 100) : 0,
+    boxes,
+  };
+}
+
 export function describeRegion(
   image: { data: Uint8ClampedArray; width: number; height: number },
   box: Box,
@@ -70,6 +131,7 @@ export function customProposals(
   image: { data: Uint8ClampedArray; width: number; height: number },
   references: Appearance[],
   previous: Box[] = [],
+  motionHints: Box[] = [],
 ): Proposal[] {
   if (!references.length) return [];
   const candidates: Proposal[] = [];
@@ -88,6 +150,18 @@ export function customProposals(
     if (similarity >= 0.55)
       candidates.push({ bbox: box, appearance: similarity });
   };
+  for (const hint of motionHints.slice(0, 12)) {
+    for (const aspect of aspects) {
+      const h = Math.min(image.height, Math.max(24, hint[3]));
+      const w = Math.min(image.width, Math.max(24, h * aspect));
+      score([
+        Math.max(0, Math.min(image.width - w, hint[0] + (hint[2] - w) * 0.5)),
+        Math.max(0, Math.min(image.height - h, hint[1] + (hint[3] - h) * 0.5)),
+        w,
+        h,
+      ]);
+    }
+  }
   for (const old of previous)
     for (const scale of [0.9, 1, 1.1])
       for (const dx of [-0.12, 0, 0.12])

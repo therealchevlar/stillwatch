@@ -2,7 +2,7 @@
 /* eslint-disable react-hooks/refs -- The monitor facade contains both UI state and DOM refs; DOM refs are read only by event handlers and effects. */
 import Link from "next/link";
 import Image from "next/image";
-import { useEffect, useId, useRef, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 import {
   Activity,
   ArrowDownToLine,
@@ -18,6 +18,8 @@ import {
   ChevronRight,
   CircleHelp,
   Clock,
+  Copy,
+  Crosshair,
   Expand,
   Eye,
   Focus,
@@ -27,6 +29,7 @@ import {
   LockKeyhole,
   Menu,
   Monitor,
+  Moon,
   MoreHorizontal,
   MousePointer2,
   Pause,
@@ -35,9 +38,11 @@ import {
   ScanLine,
   Search,
   Settings2,
+  ShieldAlert,
   ShieldCheck,
   SlidersHorizontal,
   Smartphone,
+  Sparkles,
   Square,
   Sun,
   Target,
@@ -47,6 +52,7 @@ import {
   Video,
   Volume2,
   VolumeX,
+  Webhook,
   WifiOff,
   X,
   Zap,
@@ -56,28 +62,45 @@ import {
   subjectCategories,
   categoryLabel,
   colors,
+  createRuleId,
   defaultRule,
+  matchingTracks,
   parseTarget,
+  type Point,
   type Rule,
   type Track,
+  type TriggerKind,
+  type Zone,
 } from "@/lib/vision";
 import {
   clearLocal,
   defaultSettings,
   deleteEvent,
   events,
+  getSubject,
   preferences,
-  savePreferences,
+  saveWorkspacePreferences,
+  storageStats,
+  type InferenceBackend,
   type LocalEvent,
   type Settings,
+  type Subject,
 } from "@/lib/store";
 import { alarm, browserAlert, unlockAudio } from "@/lib/alerts";
 import { useMonitor } from "./use-monitor";
 import SubjectLibrary, { SubjectPhoto } from "./subjects";
-import { getSubject, type Subject } from "@/lib/store";
+
 type Tab = "monitor" | "events" | "alerts" | "settings" | "privacy";
+type DrawMode = "none" | "include" | "exclude" | "tripwire";
+
 const time = (n: number) =>
   `${String(Math.floor(n / 3600)).padStart(2, "0")}:${String(Math.floor(n / 60) % 60).padStart(2, "0")}:${String(n % 60).padStart(2, "0")}`;
+
+const formatBytes = (bytes: number) =>
+  bytes < 1024 * 1024
+    ? `${Math.round(bytes / 1024)} KB`
+    : `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+
 function Brand() {
   return (
     <span className="brand">
@@ -88,6 +111,7 @@ function Brand() {
     </span>
   );
 }
+
 function Toggle({
   checked,
   onChange,
@@ -117,6 +141,7 @@ function Toggle({
     </label>
   );
 }
+
 function Modal({
   title,
   children,
@@ -165,13 +190,16 @@ function Modal({
     </dialog>
   );
 }
+
 export default function Workspace() {
   const [tab, setTab] = useState<Tab>("monitor"),
-    [rule, setRule] = useState<Rule>(defaultRule),
+    [rules, setRules] = useState<Rule[]>([defaultRule]),
+    [activeRuleIndex, setActiveRuleIndex] = useState(0),
     [settings, setSettings] = useState<Settings>(defaultSettings),
     [history, setHistory] = useState<LocalEvent[]>([]),
     [loaded, setLoaded] = useState(false),
     [targetOpen, setTargetOpen] = useState(false),
+    [editingRuleIndex, setEditingRuleIndex] = useState<number | null>(0),
     [subjectsOpen, setSubjectsOpen] = useState(false),
     [selectedSubject, setSelectedSubject] = useState<Subject | null>(null),
     [help, setHelp] = useState(false),
@@ -179,10 +207,41 @@ export default function Workspace() {
     [mobileNav, setMobileNav] = useState(false),
     [toast, setToast] = useState(""),
     [providers, setProviders] = useState<Record<string, boolean>>({}),
-    [install, setInstall] = useState<InstallPrompt | null>(null);
-  const m = useMonitor(rule, settings, () => {
-    void events(settings.retention).then(setHistory);
+    [aiAvailable, setAiAvailable] = useState(false),
+    [install, setInstall] = useState<InstallPrompt | null>(null),
+    [showAllTracks, setShowAllTracks] = useState(true),
+    [drawMode, setDrawMode] = useState<DrawMode>("none"),
+    [draftPoints, setDraftPoints] = useState<Point[]>([]),
+    [nightMode, setNightMode] = useState(false),
+    [clipModal, setClipModal] = useState<LocalEvent | null>(null),
+    [eventSearch, setEventSearch] = useState(""),
+    [eventFilter, setEventFilter] = useState("all"),
+    [mediaOnly, setMediaOnly] = useState(false),
+    [storage, setStorage] = useState({
+      eventBytes: 0,
+      budgetBytes: 250 * 1024 * 1024,
+    });
+
+  const safeIndex = Math.min(activeRuleIndex, Math.max(0, rules.length - 1));
+  const rule = rules[safeIndex] ?? defaultRule;
+
+  const setActiveRule = (updater: (prev: Rule) => Rule) => {
+    setRules((prev) =>
+      prev.map((r, i) => (i === safeIndex ? updater(r) : r)),
+    );
+  };
+
+  const refreshHistory = (retention = settings.retention) => {
+    void events(retention).then(setHistory);
+    void storageStats(retention).then((s) =>
+      setStorage({ eventBytes: s.eventBytes, budgetBytes: s.budgetBytes }),
+    );
+  };
+
+  const m = useMonitor(rules, settings, () => {
+    refreshHistory(settings.retention);
   });
+
   useEffect(() => {
     let canceled = false;
     if (rule.subjectId)
@@ -197,8 +256,9 @@ export default function Workspace() {
       canceled = true;
     };
   }, [rule.subjectId, rule.subjectRevision]);
+
   const chooseSubject = (s: Subject) => {
-    setRule((r) => ({
+    setActiveRule((r) => ({
       ...r,
       name: s.name,
       object: s.object,
@@ -216,13 +276,18 @@ export default function Workspace() {
       `${s.name} selected. ${m.active ? "Loading reference photos…" : "Start monitoring to track this subject."}`,
     );
   };
+
   const update = <K extends keyof Settings>(key: K, value: Settings[K]) =>
     setSettings((s) => ({ ...s, [key]: value }));
+
   useEffect(() => {
     void preferences()
       .then((p) => {
-        setRule(p.rule);
+        setRules(p.rules);
         setSettings(p.settings);
+        void storageStats(p.settings.retention).then((s) =>
+          setStorage({ eventBytes: s.eventBytes, budgetBytes: s.budgetBytes }),
+        );
         return events(p.settings.retention);
       })
       .then(setHistory)
@@ -236,6 +301,10 @@ export default function Workspace() {
       .then((r) => r.json())
       .then(setProviders)
       .catch(() => {});
+    void fetch("/api/verify")
+      .then((r) => r.json())
+      .then((d) => setAiAvailable(Boolean(d.configured)))
+      .catch(() => {});
     if ("serviceWorker" in navigator)
       void navigator.serviceWorker.register("/sw.js").catch(() => {});
     const prompt = (e: Event) => {
@@ -245,17 +314,20 @@ export default function Workspace() {
     window.addEventListener("beforeinstallprompt", prompt);
     return () => window.removeEventListener("beforeinstallprompt", prompt);
   }, []);
+
   useEffect(() => {
     if (loaded)
-      void savePreferences(rule, settings).catch(() =>
+      void saveWorkspacePreferences(rules, settings).catch(() =>
         setToast("Settings could not be saved."),
       );
-  }, [rule, settings, loaded]);
+  }, [rules, settings, loaded]);
+
   useEffect(() => {
     if (!toast) return;
     const t = setTimeout(() => setToast(""), 6500);
     return () => clearTimeout(t);
   }, [toast]);
+
   useEffect(() => {
     if (!loaded) return;
     void events(settings.retention).then(setHistory);
@@ -265,6 +337,7 @@ export default function Workspace() {
     );
     return () => clearInterval(t);
   }, [loaded, settings.retention]);
+
   const testAlert = async () => {
     try {
       await unlockAudio();
@@ -283,6 +356,7 @@ export default function Workspace() {
       setToast((e as Error).message);
     }
   };
+
   const notify = async (value: boolean) => {
     if (!value) {
       update("notifications", false);
@@ -305,6 +379,7 @@ export default function Workspace() {
       setToast("Notification permission could not be requested.");
     }
   };
+
   const download = (blob: Blob, name: string) => {
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
@@ -313,20 +388,108 @@ export default function Workspace() {
     a.click();
     setTimeout(() => URL.revokeObjectURL(url), 2000);
   };
+
   const nav = [
     { id: "monitor" as Tab, label: "Live monitor", icon: ScanLine },
     { id: "events" as Tab, label: "Event history", icon: History },
     { id: "alerts" as Tab, label: "Alert channels", icon: Bell },
     { id: "settings" as Tab, label: "Settings", icon: Settings2 },
   ];
-  const visible = m.tracks.filter(
-    (t) =>
-      !t.missing &&
-      t.class === rule.object &&
-      t.score >= rule.confidence &&
-      (rule.color === "any" || t.color === rule.color) &&
-      (!rule.reference || (t.similarity ?? 0) >= rule.similarity),
+
+  const visible = useMemo(
+    () =>
+      matchingTracks(
+        m.tracks,
+        rule,
+        m.dimensions.width,
+        m.dimensions.height,
+      ),
+    [m.tracks, rule, m.dimensions.width, m.dimensions.height],
   );
+
+  const allMatchedIds = useMemo(() => {
+    const ids = new Set<number>();
+    rules
+      .filter((r) => r.enabled !== false)
+      .forEach((r) => {
+        matchingTracks(
+          m.tracks,
+          r,
+          m.dimensions.width,
+          m.dimensions.height,
+        ).forEach((t) => ids.add(t.id));
+      });
+    return ids;
+  }, [m.tracks, rules, m.dimensions.width, m.dimensions.height]);
+
+  const filteredHistory = useMemo(() => {
+    const q = eventSearch.trim().toLowerCase();
+    return history.filter((e) => {
+      if (eventFilter !== "all" && e.kind !== eventFilter) return false;
+      if (mediaOnly && !e.screenshot && !e.clip) return false;
+      if (
+        q &&
+        !e.name.toLowerCase().includes(q) &&
+        !(e.aiSummary ?? "").toLowerCase().includes(q)
+      )
+        return false;
+      return true;
+    });
+  }, [history, eventSearch, eventFilter, mediaOnly]);
+
+  const handleOverlayClick = (e: React.MouseEvent<SVGSVGElement>) => {
+    if (drawMode === "none") return;
+    const rect = e.currentTarget.getBoundingClientRect();
+    let x = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+    if (m.mirrored) x = 1 - x;
+    const y = Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height));
+    const pt = { x, y };
+    if (drawMode === "tripwire") {
+      if (draftPoints.length === 0) {
+        setDraftPoints([pt]);
+      } else {
+        const a = draftPoints[0];
+        const b = pt;
+        setActiveRule((r) => ({
+          ...r,
+          trigger: "tripwire",
+          tripwire: {
+            id: createRuleId(),
+            name: "Tripwire",
+            a,
+            b,
+            direction: "any",
+          },
+        }));
+        setDraftPoints([]);
+        setDrawMode("none");
+        setToast("Tripwire added and rule trigger set to Tripwire crossing.");
+      }
+      return;
+    }
+    setDraftPoints((prev) => [...prev, pt]);
+  };
+
+  const commitPolygonZone = () => {
+    if (draftPoints.length < 3 || (drawMode !== "include" && drawMode !== "exclude"))
+      return;
+    const zone: Zone = {
+      id: createRuleId(),
+      name: drawMode === "include" ? "Watch zone" : "Ignore zone",
+      mode: drawMode,
+      points: draftPoints,
+    };
+    setActiveRule((r) => ({
+      ...r,
+      zones: [...(r.zones ?? []), zone],
+    }));
+    setDraftPoints([]);
+    setDrawMode("none");
+    setToast(
+      `${zone.name} saved to "${rule.name}".`,
+    );
+  };
+
   return (
     <div className="app-shell" data-ready={loaded ? "true" : "false"}>
       <aside className={`sidebar ${mobileNav ? "open" : ""}`}>
@@ -491,7 +654,10 @@ export default function Workspace() {
                 <button
                   className="button secondary"
                   disabled={!loaded}
-                  onClick={() => setTargetOpen(true)}
+                  onClick={() => {
+                    setEditingRuleIndex(safeIndex);
+                    setTargetOpen(true);
+                  }}
                 >
                   <Plus size={16} />
                   Create target
@@ -531,13 +697,20 @@ export default function Workspace() {
                 <strong>
                   {m.alert.kind === "exit"
                     ? "Target left the frame"
-                    : rule.reference
-                      ? "Possible reference match"
-                      : "Target detected"}
+                    : m.alert.kind === "tripwire"
+                      ? "Tripwire crossed"
+                      : m.alert.kind === "dwell"
+                        ? "Dwell alert"
+                        : m.alert.kind === "stationary"
+                          ? "Stationary object alert"
+                          : m.alert.rule.reference
+                            ? "Possible reference match"
+                            : "Target detected"}
                 </strong>
                 <p>
                   {m.alert.name} · {m.alert.count} in view ·{" "}
                   {new Date(m.alert.at).toLocaleTimeString()}
+                  {m.alert.aiSummary ? ` — ${m.alert.aiSummary}` : ""}
                 </p>
               </div>
               <button className="button" onClick={() => m.setAlert(null)}>
@@ -559,16 +732,35 @@ export default function Workspace() {
                           {m.active ? "Camera active" : "Camera preview"}
                         </strong>
                         <span className="subtle-tag">
-                          {m.active ? "LOCAL LIVE" : "READY WHEN YOU ARE"}
+                          {m.active
+                            ? settings.armed
+                              ? "ARMED · LOCAL"
+                              : "DISARMED"
+                            : "READY WHEN YOU ARE"}
                         </span>
+                        {m.active && m.wakeLockActive && (
+                          <span className="subtle-tag">AWAKE</span>
+                        )}
                       </div>
-                      <button
-                        className="icon-button"
-                        aria-label="Camera settings"
-                        onClick={() => setTab("settings")}
-                      >
-                        <SlidersHorizontal size={17} />
-                      </button>
+                      <div className="card-top-actions">
+                        {m.active && (
+                          <button
+                            className="icon-button"
+                            aria-label="Nightstand dim mode"
+                            title="Nightstand dim mode"
+                            onClick={() => setNightMode(true)}
+                          >
+                            <Moon size={16} />
+                          </button>
+                        )}
+                        <button
+                          className="icon-button"
+                          aria-label="Camera settings"
+                          onClick={() => setTab("settings")}
+                        >
+                          <SlidersHorizontal size={17} />
+                        </button>
+                      </div>
                     </div>
                     <div
                       className={`camera-viewport ${m.active ? "is-active" : ""}`}
@@ -595,15 +787,67 @@ export default function Workspace() {
                             transform: m.mirrored ? "scaleX(-1)" : undefined,
                           }}
                         >
+                          {(rule.zones?.length ||
+                            rule.tripwire ||
+                            drawMode !== "none") && (
+                            <svg
+                              className={`zone-svg ${drawMode !== "none" ? "drawing" : ""}`}
+                              viewBox="0 0 100 100"
+                              preserveAspectRatio="none"
+                              onClick={handleOverlayClick}
+                            >
+                              {(rule.zones ?? []).map((z) => (
+                                <polygon
+                                  key={z.id}
+                                  points={z.points
+                                    .map((p) => `${p.x * 100},${p.y * 100}`)
+                                    .join(" ")}
+                                  className={`zone-poly ${z.mode}`}
+                                />
+                              ))}
+                              {rule.tripwire && (
+                                <line
+                                  x1={rule.tripwire.a.x * 100}
+                                  y1={rule.tripwire.a.y * 100}
+                                  x2={rule.tripwire.b.x * 100}
+                                  y2={rule.tripwire.b.y * 100}
+                                  className="tripwire-line"
+                                />
+                              )}
+                              {draftPoints.length > 0 && (
+                                <>
+                                  <polyline
+                                    points={draftPoints
+                                      .map((p) => `${p.x * 100},${p.y * 100}`)
+                                      .join(" ")}
+                                    className="zone-draft"
+                                  />
+                                  {draftPoints.map((p, i) => (
+                                    <circle
+                                      key={i}
+                                      cx={p.x * 100}
+                                      cy={p.y * 100}
+                                      r="1.4"
+                                      className="zone-point"
+                                    />
+                                  ))}
+                                </>
+                              )}
+                            </svg>
+                          )}
                           {m.tracks
-                            .filter((t) => !t.missing)
+                            .filter(
+                              (t) =>
+                                !t.missing &&
+                                (showAllTracks || allMatchedIds.has(t.id)),
+                            )
                             .map((t) => (
                               <DetectionBox
                                 key={t.id}
                                 track={t}
                                 width={m.dimensions.width}
                                 height={m.dimensions.height}
-                                matched={visible.some((v) => v.id === t.id)}
+                                matched={allMatchedIds.has(t.id)}
                                 subjectName={
                                   rule.reference ? rule.name : undefined
                                 }
@@ -694,6 +938,13 @@ export default function Workspace() {
                           {m.active && (
                             <>
                               <button
+                                aria-label="Save manual snapshot"
+                                title="Save manual snapshot"
+                                onClick={() => void m.captureManualSnapshot()}
+                              >
+                                <Camera size={16} />
+                              </button>
+                              <button
                                 aria-label={
                                   m.paused
                                     ? "Resume analysis"
@@ -759,6 +1010,11 @@ export default function Workspace() {
                         <ChevronDown size={13} />
                       </label>
                       <div className="toolbar-right">
+                        {m.active && (
+                          <span className="performance" title="Scene motion">
+                            Motion {m.motion}%
+                          </span>
+                        )}
                         <span className="performance">
                           <Activity size={14} />
                           {m.active && !m.loading
@@ -781,6 +1037,125 @@ export default function Workspace() {
                         </button>
                       </div>
                     </div>
+                    <div className="calibration-bar">
+                      <div className="cal-group">
+                        <button
+                          className={`cal-chip ${settings.armed ? "active" : ""}`}
+                          onClick={() => update("armed", !settings.armed)}
+                          title="Arm or disarm alerts while keeping live preview active"
+                        >
+                          <ShieldAlert size={13} />
+                          {settings.armed ? "Armed" : "Disarmed"}
+                        </button>
+                        <button
+                          className={`cal-chip ${showAllTracks ? "active" : ""}`}
+                          onClick={() => setShowAllTracks(!showAllTracks)}
+                        >
+                          <Eye size={13} />
+                          {showAllTracks ? "All detections" : "Matches only"}
+                        </button>
+                      </div>
+                      <label className="cal-slider">
+                        <span>Confidence {Math.round(rule.confidence * 100)}%</span>
+                        <input
+                          aria-label="Live confidence threshold"
+                          type="range"
+                          min="0.3"
+                          max="0.95"
+                          step="0.05"
+                          value={rule.confidence}
+                          onChange={(e) =>
+                            setActiveRule((r) => ({
+                              ...r,
+                              confidence: +e.target.value,
+                            }))
+                          }
+                        />
+                      </label>
+                      {m.active && (
+                        <div className="cal-group">
+                          <button
+                            className={`cal-chip ${drawMode === "include" ? "active" : ""}`}
+                            onClick={() => {
+                              setDraftPoints([]);
+                              setDrawMode(
+                                drawMode === "include" ? "none" : "include",
+                              );
+                            }}
+                          >
+                            <Crosshair size={13} />
+                            Watch zone
+                          </button>
+                          <button
+                            className={`cal-chip ${drawMode === "exclude" ? "active" : ""}`}
+                            onClick={() => {
+                              setDraftPoints([]);
+                              setDrawMode(
+                                drawMode === "exclude" ? "none" : "exclude",
+                              );
+                            }}
+                          >
+                            Ignore zone
+                          </button>
+                          <button
+                            className={`cal-chip ${drawMode === "tripwire" ? "active" : ""}`}
+                            onClick={() => {
+                              setDraftPoints([]);
+                              setDrawMode(
+                                drawMode === "tripwire" ? "none" : "tripwire",
+                              );
+                            }}
+                          >
+                            Tripwire
+                          </button>
+                          {(rule.zones?.length || rule.tripwire) && (
+                            <button
+                              className="cal-chip danger-text"
+                              onClick={() => {
+                                setActiveRule((r) => ({
+                                  ...r,
+                                  zones: [],
+                                  tripwire: undefined,
+                                }));
+                                setToast("Cleared zones and tripwire for this rule.");
+                              }}
+                            >
+                              Clear shapes
+                            </button>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                    {drawMode !== "none" && m.active && (
+                      <div className="draw-banner">
+                        <span>
+                          {drawMode === "tripwire"
+                            ? draftPoints.length === 0
+                              ? "Click point A on the camera feed to start your tripwire."
+                              : "Click point B to complete your tripwire."
+                            : `Click 3+ points on the camera feed to outline a ${drawMode === "include" ? "Watch" : "Ignore"} zone (${draftPoints.length} placed).`}
+                        </span>
+                        <div>
+                          {drawMode !== "tripwire" && draftPoints.length >= 3 && (
+                            <button
+                              className="button"
+                              onClick={commitPolygonZone}
+                            >
+                              <Check size={14} /> Finish zone
+                            </button>
+                          )}
+                          <button
+                            className="button secondary"
+                            onClick={() => {
+                              setDraftPoints([]);
+                              setDrawMode("none");
+                            }}
+                          >
+                            Cancel
+                          </button>
+                        </div>
+                      </div>
+                    )}
                   </div>
                   <div className="session-stats">
                     <div>
@@ -796,7 +1171,7 @@ export default function Workspace() {
                               ? "Loading model"
                               : m.paused
                                 ? "Analysis paused"
-                                : m.phase.toLowerCase()}
+                                : m.phase.toLowerCase().replace("_", " ")}
                         </strong>
                       </span>
                     </div>
@@ -863,6 +1238,7 @@ export default function Workspace() {
                               <strong>{e.name}</strong>
                               <small>
                                 {e.kind} · {e.count} objects
+                                {e.aiSummary ? ` · ${e.aiSummary}` : ""}
                               </small>
                             </div>
                             <time>
@@ -885,8 +1261,85 @@ export default function Workspace() {
                         <Target size={17} />
                         <strong>Monitoring target</strong>
                       </div>
-                      <span className="count-pill">01</span>
+                      <div className="rule-header-actions">
+                        <span className="count-pill">
+                          {String(safeIndex + 1).padStart(2, "0")}/
+                          {String(rules.length).padStart(2, "0")}
+                        </span>
+                        <button
+                          className="icon-button"
+                          aria-label="Add another monitoring rule"
+                          title="Add another rule"
+                          onClick={() => {
+                            const nextRule: Rule = {
+                              ...defaultRule,
+                              id: createRuleId(),
+                              name: `Rule ${rules.length + 1}`,
+                            };
+                            setRules((prev) => [...prev, nextRule]);
+                            setActiveRuleIndex(rules.length);
+                            setEditingRuleIndex(rules.length);
+                            setTargetOpen(true);
+                          }}
+                        >
+                          <Plus size={15} />
+                        </button>
+                      </div>
                     </div>
+                    {rules.length > 1 && (
+                      <div className="rule-list-bar" aria-label="Configured rules">
+                        {rules.map((r, i) => {
+                          const key = r.id ?? `rule-${i}`;
+                          const rp = m.rulePhases[key];
+                          return (
+                            <div
+                              key={key}
+                              className={`rule-tab ${i === safeIndex ? "active" : ""} ${r.enabled === false ? "muted-rule" : ""}`}
+                            >
+                              <button
+                                className="rule-tab-select"
+                                onClick={() => setActiveRuleIndex(i)}
+                              >
+                                <span
+                                  className={`status-dot ${r.enabled !== false && m.active ? "green" : ""}`}
+                                />
+                                <span>{r.name}</span>
+                                {m.active && rp && (
+                                  <small>{rp.toLowerCase()}</small>
+                                )}
+                              </button>
+                              <input
+                                type="checkbox"
+                                className="switch"
+                                aria-label={`Enable rule ${r.name}`}
+                                checked={r.enabled !== false}
+                                onChange={(e) =>
+                                  setRules((prev) =>
+                                    prev.map((item, idx) =>
+                                      idx === i
+                                        ? { ...item, enabled: e.target.checked }
+                                        : item,
+                                    ),
+                                  )
+                                }
+                              />
+                              <button
+                                className="icon-button danger-text"
+                                aria-label={`Delete rule ${r.name}`}
+                                onClick={() => {
+                                  setRules((prev) =>
+                                    prev.filter((_, idx) => idx !== i),
+                                  );
+                                  setActiveRuleIndex(0);
+                                }}
+                              >
+                                <Trash2 size={13} />
+                              </button>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
                     <div className="target-body">
                       <div className="target-heading">
                         <span className="target-icon subject-target-photo">
@@ -906,7 +1359,10 @@ export default function Workspace() {
                         <button
                           className="icon-button"
                           aria-label="Edit monitoring target"
-                          onClick={() => setTargetOpen(true)}
+                          onClick={() => {
+                            setEditingRuleIndex(safeIndex);
+                            setTargetOpen(true);
+                          }}
                         >
                           <MoreHorizontal size={19} />
                         </button>
@@ -917,6 +1373,14 @@ export default function Workspace() {
                         {rule.color !== "any" && <span>{rule.color}</span>}
                         <span>{rule.minCount}+ in frame</span>
                         {rule.reference && <span>Reference match</span>}
+                        {(rule.zones?.length ?? 0) > 0 && (
+                          <span>{rule.zones!.length} zone(s)</span>
+                        )}
+                        {rule.tripwire && <span>Tripwire</span>}
+                        {rule.schedule?.enabled && <span>Scheduled</span>}
+                        {(rule.smartVerify || settings.smartVerify) && (
+                          <span>AI verify</span>
+                        )}
                       </div>
                       <p className="target-description">
                         {rule.subjectId
@@ -925,7 +1389,13 @@ export default function Workspace() {
                             ? "Alert when the target leaves the frame."
                             : rule.trigger === "return"
                               ? "Alert when the target reappears after leaving."
-                              : `Alert when ${rule.minCount === 1 ? "a" : rule.minCount} ${rule.color === "any" ? "" : rule.color + " "}${rule.object}${rule.minCount > 1 ? "s are" : " is"} visible in the camera.`}
+                              : rule.trigger === "dwell"
+                                ? `Alert when a ${rule.object} lingers for ${rule.duration}s or more.`
+                                : rule.trigger === "stationary"
+                                  ? `Alert when a ${rule.object} stays stationary for ${rule.duration}s.`
+                                  : rule.trigger === "tripwire"
+                                    ? "Alert when a matching target crosses your tripwire."
+                                    : `Alert when ${rule.minCount === 1 ? "a" : rule.minCount} ${rule.color === "any" ? "" : rule.color + " "}${rule.object}${rule.minCount > 1 ? "s are" : " is"} visible in the camera.`}
                       </p>
                       <button
                         className="text-button subject-switch"
@@ -951,13 +1421,35 @@ export default function Workspace() {
                           <strong>{rule.duration}s · 2+ frames</strong>
                         </div>
                       </div>
-                      <button
-                        className="button full secondary"
-                        onClick={() => setTargetOpen(true)}
-                      >
-                        <SlidersHorizontal size={14} />
-                        Edit target & rules
-                      </button>
+                      <div className="rule-action-row">
+                        <button
+                          className="button full secondary"
+                          onClick={() => {
+                            setEditingRuleIndex(safeIndex);
+                            setTargetOpen(true);
+                          }}
+                        >
+                          <SlidersHorizontal size={14} />
+                          Edit target & rules
+                        </button>
+                        <button
+                          className="icon-button"
+                          aria-label="Duplicate rule"
+                          title="Duplicate rule"
+                          onClick={() => {
+                            const copy: Rule = {
+                              ...rule,
+                              id: createRuleId(),
+                              name: `${rule.name} (copy)`.slice(0, 100),
+                            };
+                            setRules((prev) => [...prev, copy]);
+                            setActiveRuleIndex(rules.length);
+                            setToast(`Duplicated "${rule.name}".`);
+                          }}
+                        >
+                          <Copy size={15} />
+                        </button>
+                      </div>
                     </div>
                   </section>
                   <section className="panel quick-alerts">
@@ -1013,7 +1505,7 @@ export default function Workspace() {
                       </strong>
                       <p>
                         {settings.clips
-                          ? "Clips use a small in-memory buffer. Only triggered clips are saved locally."
+                          ? "Clips use a rolling pre-roll buffer. Only triggered clips are saved locally."
                           : settings.screenshots
                             ? "Only detection screenshots are saved locally. Your normal feed is never recorded."
                             : "Your live feed is processed on this device. Evidence capture is off by default."}
@@ -1057,7 +1549,9 @@ export default function Workspace() {
                   <span className="count-pill">{history.length}</span>
                 </strong>
                 <span className="muted">
-                  Retained for {settings.retention} days · maximum 200 events
+                  {formatBytes(storage.eventBytes)} /{" "}
+                  {formatBytes(storage.budgetBytes)} · {settings.retention} days
+                  · max 200 events
                 </span>
                 <button
                   className="text-button danger-text"
@@ -1067,6 +1561,41 @@ export default function Workspace() {
                   Delete all local data
                 </button>
               </div>
+              {history.length > 0 && (
+                <div className="history-filters">
+                  <label className="search-field">
+                    <Search size={15} />
+                    <input
+                      aria-label="Filter events"
+                      value={eventSearch}
+                      onChange={(e) => setEventSearch(e.target.value)}
+                      placeholder="Search rule name or AI summary…"
+                    />
+                  </label>
+                  <select
+                    aria-label="Filter by trigger type"
+                    value={eventFilter}
+                    onChange={(e) => setEventFilter(e.target.value)}
+                  >
+                    <option value="all">All event types</option>
+                    <option value="entry">Entry</option>
+                    <option value="exit">Exit</option>
+                    <option value="return">Return</option>
+                    <option value="dwell">Dwell</option>
+                    <option value="tripwire">Tripwire</option>
+                    <option value="stationary">Stationary</option>
+                    <option value="manual">Manual snapshot</option>
+                  </select>
+                  <label className="filter-check">
+                    <input
+                      type="checkbox"
+                      checked={mediaOnly}
+                      onChange={(e) => setMediaOnly(e.target.checked)}
+                    />
+                    <span>With media only</span>
+                  </label>
+                </div>
+              )}
               {history.length === 0 ? (
                 <div className="large-empty">
                   <History size={38} strokeWidth={1} />
@@ -1080,9 +1609,14 @@ export default function Workspace() {
                     Go to live monitor <ArrowRight size={16} />
                   </button>
                 </div>
+              ) : filteredHistory.length === 0 ? (
+                <div className="large-empty">
+                  <h2>No matching events</h2>
+                  <p>Adjust your search or filter criteria.</p>
+                </div>
               ) : (
                 <div className="event-grid">
-                  {history.map((e) => (
+                  {filteredHistory.map((e) => (
                     <article className="event-card" key={e.id}>
                       {e.screenshot ? (
                         <BlobMedia blob={e.screenshot} />
@@ -1101,12 +1635,24 @@ export default function Workspace() {
                             ? `${Math.round(e.confidence * 100)}% confidence`
                             : "Target absent"}
                         </p>
+                        {e.aiSummary && (
+                          <p className={`ai-verdict ${e.aiVerdict ?? "confirmed"}`}>
+                            <Sparkles size={12} />{" "}
+                            <strong>AI ({e.aiVerdict}):</strong> {e.aiSummary}
+                          </p>
+                        )}
                         <p className="delivery-status">
                           {Object.entries(e.deliveries ?? {})
                             .map(([k, v]) => `${k}: ${v}`)
                             .join(" · ")}
                         </p>
                         <div className="event-actions">
+                          {e.clip && (
+                            <button onClick={() => setClipModal(e)}>
+                              <Play size={14} />
+                              Watch clip
+                            </button>
+                          )}
                           {e.screenshot && (
                             <button
                               onClick={() =>
@@ -1130,7 +1676,7 @@ export default function Workspace() {
                               }
                             >
                               <Video size={14} />
-                              Clip
+                              Download clip
                             </button>
                           )}
                           <button
@@ -1160,9 +1706,9 @@ export default function Workspace() {
                             className="icon-button danger-text"
                             aria-label={`Delete event ${e.name}`}
                             onClick={() =>
-                              void deleteEvent(e.id)
-                                .then(() => events(settings.retention))
-                                .then(setHistory)
+                              void deleteEvent(e.id).then(() =>
+                                refreshHistory(settings.retention),
+                              )
                             }
                           >
                             <Trash2 size={15} />
@@ -1217,6 +1763,17 @@ export default function Workspace() {
                   description="Active-page notifications where the browser permits. Not a background monitoring service."
                   checked={settings.notifications}
                   onChange={(v) => void notify(v)}
+                />
+                <Toggle
+                  label="AI event verification (Gemini)"
+                  description={
+                    aiAvailable
+                      ? "Sends only the single triggered snapshot to verify false alarms and write a concise summary."
+                      : "Server Gemini capability not configured."
+                  }
+                  checked={settings.smartVerify}
+                  disabled={!aiAvailable}
+                  onChange={(v) => update("smartVerify", v)}
                 />
                 <button
                   className="button secondary"
@@ -1291,6 +1848,58 @@ export default function Workspace() {
                     )}
                   </div>
                 ))}
+                <div className="provider-row">
+                  <Toggle
+                    label="Webhook (Discord / Slack / ntfy / JSON)"
+                    description={
+                      providers.webhook
+                        ? "Server webhook configured"
+                        : "Enter an HTTPS webhook URL below or configure WEBHOOK_URL on server"
+                    }
+                    checked={settings.webhook}
+                    disabled={!providers.webhook && !settings.webhookUrl.trim()}
+                    onChange={(v) => update("webhook", v)}
+                  />
+                  <label className="field">
+                    HTTPS Webhook URL (optional)
+                    <input
+                      type="url"
+                      value={settings.webhookUrl}
+                      onChange={(e) => update("webhookUrl", e.target.value)}
+                      placeholder="https://discord.com/api/webhooks/..."
+                    />
+                  </label>
+                  {(providers.webhook || settings.webhookUrl.trim()) && (
+                    <button
+                      className="text-button"
+                      onClick={async () => {
+                        try {
+                          const r = await fetch("/api/notify", {
+                            method: "POST",
+                            headers: { "Content-Type": "application/json" },
+                            body: JSON.stringify({
+                              id: crypto.randomUUID(),
+                              name: "Test webhook",
+                              count: 1,
+                              channels: ["webhook"],
+                              webhookUrl: settings.webhookUrl.trim() || undefined,
+                            }),
+                          });
+                          const d = await r.json();
+                          setToast(
+                            r.ok
+                              ? `webhook: ${d.statuses.webhook}`
+                              : (d.error ?? "Webhook test failed"),
+                          );
+                        } catch {
+                          setToast("Webhook test failed. Check the URL.");
+                        }
+                      }}
+                    >
+                      <Webhook size={13} /> Test webhook
+                    </button>
+                  )}
+                </div>
                 <a className="text-button" href="/guide#providers">
                   Provider setup instructions <ArrowUpRight size={14} />
                 </a>
@@ -1315,11 +1924,37 @@ export default function Workspace() {
                   onChange={m.setMirrored}
                 />
                 <Toggle
+                  label="Keep screen awake while monitoring"
+                  description="Uses the Screen Wake Lock API so phones and laptops don’t sleep mid-watch."
+                  checked={settings.wakeLock}
+                  onChange={(v) => update("wakeLock", v)}
+                />
+                <Toggle
+                  label="Motion-gated inference"
+                  description="Skip redundant neural-net passes when the scene is completely still."
+                  checked={settings.motionGate}
+                  onChange={(v) => update("motionGate", v)}
+                />
+                <Toggle
                   label="Low-power mode"
                   description="480 px analysis at up to 2 frames per second."
                   checked={settings.lowPower}
                   onChange={(v) => update("lowPower", v)}
                 />
+                <label className="field">
+                  Inference acceleration backend (takes effect next camera start)
+                  <select
+                    value={settings.backend}
+                    onChange={(e) =>
+                      update("backend", e.target.value as InferenceBackend)
+                    }
+                  >
+                    <option value="auto">Auto (WebGL GPU → WASM → CPU)</option>
+                    <option value="webgl">WebGL (GPU accelerated)</option>
+                    <option value="wasm">WASM (CPU vectorized)</option>
+                    <option value="cpu">CPU compatibility fallback</option>
+                  </select>
+                </label>
                 <label className="field">
                   Processing rate · {settings.fps} fps maximum
                   <input
@@ -1377,8 +2012,14 @@ export default function Workspace() {
                   onChange={(v) => update("screenshots", v)}
                 />
                 <Toggle
+                  label="Annotate saved screenshots"
+                  description="Draw bounding boxes, zones, and timestamp onto captured evidence images."
+                  checked={settings.annotatedScreenshots}
+                  onChange={(v) => update("annotatedScreenshots", v)}
+                />
+                <Toggle
                   label="Event clips"
-                  description="Opt in to a bounded video-only memory buffer. Only triggered clips are stored."
+                  description="Opt in to a rolling video-only memory buffer. Only triggered clips are stored."
                   checked={settings.clips}
                   onChange={(v) => update("clips", v)}
                 />
@@ -1394,9 +2035,9 @@ export default function Workspace() {
                   </select>
                 </label>
                 <p className="inline-note">
-                  Clips may include 0–3 seconds before detection. Stopping
-                  monitoring cancels an unfinished clip. No microphone audio is
-                  captured.
+                  WebM clips maintain a seamless ~4 second pre-roll buffer.
+                  Stopping monitoring cancels an unfinished clip. No microphone
+                  audio is captured.
                 </p>
                 <label className="field">
                   Retention
@@ -1457,8 +2098,8 @@ export default function Workspace() {
                   <h3>Evidence is your choice</h3>
                   <p>
                     Screenshots and clips start disabled. Enabled evidence stays
-                    in this browser’s IndexedDB, is limited to 200 events, and
-                    expires on the next open or retention check.
+                    in this browser’s IndexedDB, is capped at 200 events and
+                    250 MB, and expires on the next open or retention check.
                   </p>
                 </article>
                 <article>
@@ -1468,9 +2109,7 @@ export default function Workspace() {
                     Saved subjects keep their reference photos in this browser
                     until you delete them. References provide probabilistic
                     visual appearance matches. This is not a verified identity
-                    or a reliable facial recognition service. Embeddings last
-                    only until the session ends; saved subject photos stay until
-                    deleted.
+                    or a reliable facial recognition service.
                   </p>
                 </article>
               </div>
@@ -1484,11 +2123,9 @@ export default function Workspace() {
                   always has a visible indicator.
                 </p>
                 <p>
-                  If you enable a configured external alert channel, the rule
-                  name and object count go to that provider and the operator’s
-                  configured recipient. No image is sent. Browser and device
-                  restrictions can interrupt monitoring; this product is not an
-                  emergency response system.
+                  If you opt in to AI Event Verification, only a single
+                  triggered snapshot is sent to the server for verification and
+                  a scene summary—never continuous video.
                 </p>
                 <div className="button-row">
                   <button
@@ -1514,11 +2151,52 @@ export default function Workspace() {
           </a>
         </footer>
       </div>
+
+      {nightMode && m.active && (
+        <div
+          className="nightstand-overlay"
+          role="button"
+          tabIndex={0}
+          aria-label="Exit nightstand dim mode"
+          onClick={() => setNightMode(false)}
+          onKeyDown={(e) => {
+            if (e.key === "Enter" || e.key === " ") setNightMode(false);
+          }}
+        >
+          <div className="nightstand-clock">
+            {new Date().toLocaleTimeString([], {
+              hour: "2-digit",
+              minute: "2-digit",
+            })}
+          </div>
+          <p>
+            <span className="status-dot green" /> Stillwatch active ·{" "}
+            {rules.filter((r) => r.enabled !== false).length} rule(s) ·{" "}
+            {m.phase.toLowerCase()}
+          </p>
+          <small>Tap anywhere or press Enter to wake screen</small>
+        </div>
+      )}
+
+      {clipModal?.clip && (
+        <ClipPreviewModal
+          event={clipModal}
+          onClose={() => setClipModal(null)}
+        />
+      )}
+
       {targetOpen && (
         <TargetDialog
-          rule={rule}
+          rule={
+            rules[editingRuleIndex ?? safeIndex] ?? rule
+          }
+          aiAvailable={aiAvailable}
           onSave={(r) => {
-            setRule(r);
+            const idx = editingRuleIndex ?? safeIndex;
+            setRules((prev) =>
+              prev.map((item, i) => (i === idx ? r : item)),
+            );
+            setActiveRuleIndex(idx);
             setTargetOpen(false);
           }}
           onClose={() => setTargetOpen(false)}
@@ -1539,10 +2217,15 @@ export default function Workspace() {
             selectedId={rule.subjectId}
             onSelect={chooseSubject}
             onDelete={(id) => {
-              if (rule.subjectId === id) {
+              const affected = rules.some((r) => r.subjectId === id);
+              if (affected) {
                 m.stop();
                 m.clearReferences();
-                setRule(defaultRule);
+                setRules((prev) =>
+                  prev.map((r) =>
+                    r.subjectId === id ? { ...defaultRule, id: r.id } : r,
+                  ),
+                );
                 setSelectedSubject(null);
                 setToast(
                   "Subject and its saved reference photos deleted. Monitoring stopped.",
@@ -1553,16 +2236,18 @@ export default function Workspace() {
               if (rule.subjectId)
                 void getSubject(rule.subjectId).then((s) => {
                   if (s) {
-                    setRule((r) => ({
-                      ...(r.subjectId === s.id
-                        ? {
-                            ...r,
-                            name: s.name,
-                            object: s.object,
-                            subjectRevision: Date.now(),
-                          }
-                        : r),
-                    }));
+                    setRules((prev) =>
+                      prev.map((r) =>
+                        r.subjectId === s.id
+                          ? {
+                              ...r,
+                              name: s.name,
+                              object: s.object,
+                              subjectRevision: Date.now(),
+                            }
+                          : r,
+                      ),
+                    );
                   }
                 });
             }}
@@ -1585,17 +2270,17 @@ export default function Workspace() {
               {
                 icon: Target,
                 title: "2. Choose what matters",
-                text: "Set a class, color or count. Add a reference for visual similarity, with permission.",
+                text: "Run multiple rules at once, outline Watch/Ignore zones or tripwires, or save named subjects.",
               },
               {
                 icon: Bell,
                 title: "3. Make it your kind of alert",
-                text: "Test your sound. Optionally allow notifications or local evidence capture.",
+                text: "Test your sound. Optionally enable notifications, rolling clips, webhooks, or AI verification.",
               },
               {
                 icon: Monitor,
                 title: "4. Keep this page visible",
-                text: "Monitoring runs on this device. Hidden tabs pause analysis; mobile systems may suspend cameras.",
+                text: "Screen Wake Lock keeps your device awake while monitoring. Use Nightstand dim mode to save screen power.",
               },
             ].map((s) => (
               <div className="tutorial-step" key={s.title}>
@@ -1641,8 +2326,13 @@ export default function Workspace() {
                   m.stop();
                   await clearLocal();
                   setHistory([]);
+                  setStorage({
+                    eventBytes: 0,
+                    budgetBytes: 250 * 1024 * 1024,
+                  });
                   setSettings(defaultSettings);
-                  setRule(defaultRule);
+                  setRules([defaultRule]);
+                  setActiveRuleIndex(0);
                   setDeleteOpen(false);
                   setToast("All local data deleted.");
                 }}
@@ -1666,7 +2356,46 @@ export default function Workspace() {
     </div>
   );
 }
+
 type InstallPrompt = Event & { prompt: () => Promise<void> };
+
+function ClipPreviewModal({
+  event,
+  onClose,
+}: {
+  event: LocalEvent;
+  onClose: () => void;
+}) {
+  const [url, setUrl] = useState("");
+  useEffect(() => {
+    if (!event.clip) return;
+    const u = URL.createObjectURL(event.clip);
+    // eslint-disable-next-line react-hooks/set-state-in-effect
+    setUrl(u);
+    return () => URL.revokeObjectURL(u);
+  }, [event.clip]);
+  return (
+    <Modal title={`${event.name} · Event clip`} onClose={onClose} wide>
+      <div className="modal-body">
+        {url && (
+          <video
+            className="clip-player"
+            src={url}
+            controls
+            autoPlay
+            playsInline
+          />
+        )}
+        <p className="muted" style={{ marginTop: 12 }}>
+          {new Date(event.at).toLocaleString()} · {event.kind} · {event.count}{" "}
+          in view
+          {event.aiSummary ? ` — ${event.aiSummary}` : ""}
+        </p>
+      </div>
+    </Modal>
+  );
+}
+
 function DetectionBox({
   track: t,
   width,
@@ -1702,6 +2431,7 @@ function DetectionBox({
     </div>
   );
 }
+
 function BlobMedia({ blob }: { blob: Blob }) {
   const [url, setUrl] = useState("");
   useEffect(() => {
@@ -1722,14 +2452,63 @@ function BlobMedia({ blob }: { blob: Blob }) {
   ) : null;
 }
 
+const RULE_PRESETS: { label: string; patch: Partial<Rule> }[] = [
+  {
+    label: "Door visitor",
+    patch: {
+      name: "Door visitor",
+      object: "person",
+      color: "any",
+      trigger: "entry",
+      duration: 0.5,
+      cooldown: 30,
+    },
+  },
+  {
+    label: "Driveway car",
+    patch: {
+      name: "Driveway car",
+      object: "car",
+      color: "any",
+      trigger: "entry",
+      duration: 1,
+      cooldown: 60,
+    },
+  },
+  {
+    label: "Loitering watch",
+    patch: {
+      name: "Loitering person",
+      object: "person",
+      color: "any",
+      trigger: "dwell",
+      duration: 5,
+      cooldown: 60,
+    },
+  },
+  {
+    label: "Left-behind item",
+    patch: {
+      name: "Left-behind bag",
+      object: "backpack",
+      color: "any",
+      trigger: "stationary",
+      duration: 10,
+      cooldown: 120,
+    },
+  },
+];
+
 function TargetDialog({
   rule,
+  aiAvailable,
   onSave,
   onClose,
   monitor: m,
   onSubjects,
 }: {
   rule: Rule;
+  aiAvailable: boolean;
   onSave: (r: Rule) => void;
   onClose: () => void;
   monitor: ReturnType<typeof useMonitor>;
@@ -1908,6 +2687,18 @@ function TargetDialog({
             </div>
             {method === "preset" && (
               <>
+                <div className="suggestions" style={{ marginBottom: 12 }}>
+                  {RULE_PRESETS.map((p) => (
+                    <button
+                      key={p.label}
+                      onClick={() =>
+                        setDraft((r) => ({ ...r, ...p.patch, subjectId: undefined, reference: false }))
+                      }
+                    >
+                      {p.label}
+                    </button>
+                  ))}
+                </div>
                 <label className="search-field">
                   <Search size={17} />
                   <input
@@ -1938,9 +2729,9 @@ function TargetDialog({
                     ))}
                 </div>
                 <p className="inline-note">
-                  Package detection is not supported by the current model.
-                  “Truck” includes some vans; vehicle subtypes are not
-                  guaranteed.
+                  Package detection is not supported by the local detector
+                  alone—use AI Event Verification in step 2 or Add subject for
+                  custom items.
                 </p>
               </>
             )}
@@ -1970,7 +2761,7 @@ function TargetDialog({
                 <p className="inline-note">
                   Text becomes a class, color and count rule. Clothing,
                   arbitrary concepts and identity descriptions require a
-                  reference and cannot be reliably interpreted from text.
+                  reference or AI verification.
                 </p>
               </>
             )}
@@ -2162,13 +2953,16 @@ function TargetDialog({
                 <select
                   value={draft.trigger}
                   onChange={(e) =>
-                    set("trigger", e.target.value as Rule["trigger"])
+                    set("trigger", e.target.value as TriggerKind)
                   }
                 >
                   <option value="presence">Presence / count</option>
                   <option value="entry">Entry</option>
                   <option value="exit">Exit after 2s absence</option>
                   <option value="return">Return after absence</option>
+                  <option value="dwell">Dwell / loitering</option>
+                  <option value="tripwire">Tripwire crossing</option>
+                  <option value="stationary">Stationary / left behind</option>
                 </select>
               </label>
               <label className="field">
@@ -2199,7 +2993,7 @@ function TargetDialog({
                 />
               </label>
               <label className="field">
-                Visible duration
+                Visible / dwell duration
                 <select
                   value={draft.duration}
                   onChange={(e) => set("duration", +e.target.value)}
@@ -2208,6 +3002,9 @@ function TargetDialog({
                   <option value="0.5">0.5 seconds</option>
                   <option value="1">1 second</option>
                   <option value="3">3 seconds</option>
+                  <option value="5">5 seconds</option>
+                  <option value="10">10 seconds</option>
+                  <option value="30">30 seconds</option>
                 </select>
               </label>
               <label className="field">
@@ -2255,6 +3052,75 @@ function TargetDialog({
               checked={draft.repeat}
               onChange={(v) => set("repeat", v)}
             />
+            <Toggle
+              label="Active schedule"
+              description="Restrict when this rule fires (e.g., overnight 22:00 to 06:00)."
+              checked={Boolean(draft.schedule?.enabled)}
+              onChange={(v) =>
+                set("schedule", {
+                  enabled: v,
+                  startHour: draft.schedule?.startHour ?? 22,
+                  endHour: draft.schedule?.endHour ?? 6,
+                  days: draft.schedule?.days ?? [0, 1, 2, 3, 4, 5, 6],
+                })
+              }
+            />
+            {draft.schedule?.enabled && (
+              <div className="form-grid">
+                <label className="field">
+                  Start hour (0–23)
+                  <input
+                    type="number"
+                    min="0"
+                    max="23"
+                    value={draft.schedule.startHour}
+                    onChange={(e) =>
+                      set("schedule", {
+                        ...draft.schedule!,
+                        startHour: Math.max(0, Math.min(23, +e.target.value)),
+                      })
+                    }
+                  />
+                </label>
+                <label className="field">
+                  End hour (0–23)
+                  <input
+                    type="number"
+                    min="0"
+                    max="23"
+                    value={draft.schedule.endHour}
+                    onChange={(e) =>
+                      set("schedule", {
+                        ...draft.schedule!,
+                        endHour: Math.max(0, Math.min(23, +e.target.value)),
+                      })
+                    }
+                  />
+                </label>
+              </div>
+            )}
+            <Toggle
+              label="AI event verification (Gemini)"
+              description={
+                aiAvailable
+                  ? "Verify triggered snapshots with Gemini Vision to reduce false alarms and generate a scene summary."
+                  : "Requires GEMINI_API_KEY configured on the server."
+              }
+              checked={Boolean(draft.smartVerify)}
+              disabled={!aiAvailable}
+              onChange={(v) => set("smartVerify", v)}
+            />
+            {draft.smartVerify && aiAvailable && (
+              <label className="field">
+                Semantic verification condition (optional)
+                <input
+                  value={draft.semanticQuery ?? ""}
+                  onChange={(e) => set("semanticQuery", e.target.value)}
+                  maxLength={240}
+                  placeholder="e.g. Confirm someone placed a cardboard package at the door"
+                />
+              </label>
+            )}
           </>
         )}
         {step === 3 && (
@@ -2264,8 +3130,10 @@ function TargetDialog({
             </div>
             <h3>Ready to keep an eye out.</h3>
             <p>
-              Your rule will use on-device processing. No cloud analysis is
-              enabled.
+              Your rule will use on-device processing.
+              {draft.smartVerify
+                ? " Triggered snapshots will also be verified via Gemini."
+                : " No cloud analysis is enabled."}
             </p>
             <div className="review-rule">
               <h2>{draft.name}</h2>
@@ -2278,6 +3146,9 @@ function TargetDialog({
               <p>
                 {draft.trigger} · {draft.cooldown}s cooldown
                 {draft.reference ? " · possible reference match" : ""}
+                {draft.schedule?.enabled
+                  ? ` · ${draft.schedule.startHour}:00–${draft.schedule.endHour}:00`
+                  : ""}
               </p>
             </div>
             <ul className="review-list">
@@ -2333,6 +3204,8 @@ function TargetDialog({
             onClick={() =>
               onSave({
                 ...draft,
+                id: draft.id ?? createRuleId(),
+                enabled: draft.enabled !== false,
                 maxCount: Math.max(draft.minCount, draft.maxCount),
               })
             }

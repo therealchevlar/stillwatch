@@ -1,17 +1,117 @@
 "use client";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { validateReference } from "@/lib/images";
-import { Tracker, RuleEngine, type Track, type Rule } from "@/lib/vision";
+import {
+  RuleEngine,
+  Tracker,
+  type Phase,
+  type Rule,
+  type Track,
+} from "@/lib/vision";
+import { CUSTOM_OBJECT } from "@/lib/custom-match";
 import { alarm, browserAlert, unlockAudio } from "@/lib/alerts";
 import {
-  saveEvent,
+  getSubject,
   pruneEvents,
+  saveEvent,
   type LocalEvent,
   type Settings,
-  getSubject,
 } from "@/lib/store";
-export function useMonitor(
+
+function blobToBase64(blob: Blob): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const result = String(reader.result ?? "");
+      const idx = result.indexOf(",");
+      resolve(idx >= 0 ? result.slice(idx + 1) : result);
+    };
+    reader.onerror = () => reject(new Error("Could not encode frame."));
+    reader.readAsDataURL(blob);
+  });
+}
+
+function drawAnnotatedFrame(
+  ctx: CanvasRenderingContext2D,
+  width: number,
+  height: number,
+  tracks: Track[],
+  matches: Track[],
   rule: Rule,
+  dims: { width: number; height: number },
+  mirrored: boolean,
+) {
+  if (mirrored) {
+    ctx.save();
+    ctx.translate(width, 0);
+    ctx.scale(-1, 1);
+  }
+  const sx = width / (dims.width || width);
+  const sy = height / (dims.height || height);
+  // Draw zones
+  for (const z of rule.zones ?? []) {
+    if (z.points.length < 3) continue;
+    ctx.save();
+    ctx.beginPath();
+    z.points.forEach((p, idx) => {
+      const px = p.x * width;
+      const py = p.y * height;
+      if (idx === 0) ctx.moveTo(px, py);
+      else ctx.lineTo(px, py);
+    });
+    ctx.closePath();
+    ctx.fillStyle =
+      z.mode === "exclude" ? "rgba(217, 119, 6, 0.14)" : "rgba(33, 79, 67, 0.14)";
+    ctx.strokeStyle =
+      z.mode === "exclude" ? "rgba(217, 119, 6, 0.85)" : "rgba(145, 215, 162, 0.9)";
+    ctx.lineWidth = 2;
+    ctx.fill();
+    ctx.stroke();
+    ctx.restore();
+  }
+  // Draw tripwire
+  if (rule.trigger === "tripwire" && rule.tripwire) {
+    ctx.save();
+    ctx.beginPath();
+    ctx.moveTo(rule.tripwire.a.x * width, rule.tripwire.a.y * height);
+    ctx.lineTo(rule.tripwire.b.x * width, rule.tripwire.b.y * height);
+    ctx.strokeStyle = "#91d7a2";
+    ctx.lineWidth = 3;
+    ctx.stroke();
+    ctx.restore();
+  }
+  // Draw bounding boxes
+  const matchSet = new Set(matches.map((m) => m.id));
+  for (const t of tracks.filter((x) => !x.missing)) {
+    const matched = matchSet.has(t.id);
+    const x = t.bbox[0] * sx;
+    const y = t.bbox[1] * sy;
+    const w = t.bbox[2] * sx;
+    const h = t.bbox[3] * sy;
+    ctx.strokeStyle = matched ? "#91d7a2" : "#b3bdb8";
+    ctx.lineWidth = matched ? 3 : 1.5;
+    ctx.strokeRect(x, y, w, h);
+    const label = `${matched && rule.reference ? rule.name : t.class} #${t.id} · ${Math.round(t.score * 100)}%`;
+    ctx.font = "600 13px sans-serif";
+    const textW = ctx.measureText(label).width + 12;
+    ctx.fillStyle = "rgba(31, 60, 45, 0.9)";
+    ctx.fillRect(x, Math.max(0, y - 22), textW, 22);
+    ctx.fillStyle = "#ffffff";
+    ctx.fillText(label, x + 6, Math.max(15, y - 6));
+  }
+  if (mirrored) ctx.restore();
+  // Burn crisp timestamp banner
+  const stamp = `stillwatch · ${rule.name} · ${new Date().toLocaleString()}`;
+  ctx.font = "600 12px sans-serif";
+  const sw = ctx.measureText(stamp).width + 18;
+  ctx.fillStyle = "rgba(18, 37, 27, 0.84)";
+  ctx.fillRect(12, height - 34, Math.min(width - 24, sw), 24);
+  ctx.fillStyle = "#eaf2ee";
+  ctx.fillText(stamp, 20, height - 18);
+}
+
+export function useMonitor(
+  rules: Rule[],
   settings: Settings,
   onEvent: (event: LocalEvent) => void,
 ) {
@@ -20,25 +120,32 @@ export function useMonitor(
   const stream = useRef<MediaStream | null>(null),
     worker = useRef<Worker | null>(null),
     tracker = useRef(new Tracker()),
-    engine = useRef(new RuleEngine());
-  const ruleRef = useRef(rule),
+    engines = useRef(new Map<string, RuleEngine>());
+  const rulesRef = useRef(rules),
     settingsRef = useRef(settings),
     eventRef = useRef(onEvent);
+
   useEffect(() => {
-    ruleRef.current = rule;
+    rulesRef.current = rules;
     settingsRef.current = settings;
     eventRef.current = onEvent;
-  }, [rule, settings, onEvent]);
+  }, [rules, settings, onEvent]);
+
   const running = useRef(false),
     ready = useRef(false),
     busy = useRef(false),
     frameAt = useRef(0),
+    frameSeq = useRef(0),
+    ruleEpoch = useRef(0),
     startedAt = useRef(0),
     generation = useRef(0),
-    referenceGeneration = useRef(0);
+    referenceGeneration = useRef(0),
+    wakeLockRef = useRef<WakeLockSentinel | null>(null);
+
   const recorder = useRef<MediaRecorder | null>(null),
     clipTrigger = useRef<LocalEvent | null>(null),
     clipTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+
   const [active, setActive] = useState(false),
     [loading, setLoading] = useState(false),
     [model, setModel] = useState("Model loads when you start"),
@@ -47,9 +154,11 @@ export function useMonitor(
     [devices, setDevices] = useState<MediaDeviceInfo[]>([]),
     [device, setDevice] = useState(""),
     [tracks, setTracks] = useState<Track[]>([]),
-    [phase, setPhase] = useState("SEARCHING"),
+    [phase, setPhase] = useState<Phase>("SEARCHING"),
+    [rulePhases, setRulePhases] = useState<Record<string, Phase>>({}),
     [fps, setFps] = useState(0),
     [latency, setLatency] = useState(0),
+    [motion, setMotion] = useState(0),
     [dimensions, setDimensions] = useState({ width: 640, height: 480 }),
     [dark, setDark] = useState(false),
     [refs, setRefs] = useState(0),
@@ -57,10 +166,12 @@ export function useMonitor(
     [mirrored, setMirrored] = useState(false),
     [torch, setTorch] = useState(false),
     [torchSupported, setTorchSupported] = useState(false),
+    [wakeLockActive, setWakeLockActive] = useState(false),
     [paused, setPaused] = useState(false),
     [online, setOnline] = useState(true),
     [elapsed, setElapsed] = useState(0),
     [alert, setAlert] = useState<LocalEvent | null>(null);
+
   const persist = useCallback(async (event: LocalEvent, session: number) => {
     if (session !== generation.current) return;
     try {
@@ -73,6 +184,42 @@ export function useMonitor(
       );
     }
   }, []);
+
+  const acquireWakeLock = useCallback(async () => {
+    if (
+      !running.current ||
+      !settingsRef.current.wakeLock ||
+      typeof navigator === "undefined" ||
+      !("wakeLock" in navigator)
+    ) {
+      return;
+    }
+    try {
+      wakeLockRef.current?.release().catch(() => {});
+      const sentinel = await navigator.wakeLock.request("screen");
+      wakeLockRef.current = sentinel;
+      setWakeLockActive(true);
+      sentinel.addEventListener("release", () => {
+        setWakeLockActive(false);
+      });
+    } catch {
+      queueMicrotask(() => setWakeLockActive(false));
+    }
+  }, []);
+
+  const releaseWakeLock = useCallback(() => {
+    const sentinel = wakeLockRef.current;
+    wakeLockRef.current = null;
+    if (sentinel) {
+      void sentinel
+        .release()
+        .catch(() => {})
+        .finally(() => setWakeLockActive(false));
+    } else {
+      queueMicrotask(() => setWakeLockActive(false));
+    }
+  }, []);
+
   const startBuffer = useRef<() => void>(() => {});
   useEffect(() => {
     startBuffer.current = () => {
@@ -94,12 +241,35 @@ export function useMonitor(
           videoBitsPerSecond: 700000,
         });
         recorder.current = r;
-        const chunks: Blob[] = [];
+        const isWebm = (mime ?? r.mimeType ?? "").includes("webm");
+        let initChunk: Blob | null = null;
+        const preChunks: Blob[] = [];
+        const postChunks: Blob[] = [];
         let size = 0;
+
         r.ondataavailable = (e) => {
-          if (e.data.size) {
+          if (!e.data.size) return;
+          if (isWebm) {
+            if (!initChunk) {
+              initChunk = e.data;
+              return;
+            }
+            if (clipTrigger.current) {
+              size += e.data.size;
+              if (size < 12 * 1024 * 1024) postChunks.push(e.data);
+              else {
+                clipTrigger.current = null;
+                setError("Clip exceeded the 12 MB memory limit.");
+                if (r.state === "recording") r.stop();
+              }
+            } else {
+              preChunks.push(e.data);
+              // Keep rolling ~4 second pre-roll window before trigger
+              while (preChunks.length > 4) preChunks.shift();
+            }
+          } else {
             size += e.data.size;
-            if (size < 12 * 1024 * 1024) chunks.push(e.data);
+            if (size < 12 * 1024 * 1024) preChunks.push(e.data);
             else {
               clipTrigger.current = null;
               setError("Clip exceeded the 12 MB memory limit.");
@@ -107,24 +277,31 @@ export function useMonitor(
             }
           }
         };
+
         r.onstop = () => {
           const target = clipTrigger.current;
           clipTrigger.current = null;
-          if (target && running.current && chunks.length)
+          const allChunks = isWebm
+            ? [...(initChunk ? [initChunk] : []), ...preChunks, ...postChunks]
+            : preChunks;
+          if (target && running.current && allChunks.length)
             void persist(
               {
                 ...target,
-                clip: new Blob(chunks, { type: r.mimeType }),
+                clip: new Blob(allChunks, { type: r.mimeType }),
               },
               session,
             );
           if (recorder.current === r) recorder.current = null;
           if (running.current) setTimeout(() => startBuffer.current(), 50);
         };
-        r.start(500);
-        clipTimer.current = setTimeout(() => {
-          if (!clipTrigger.current && r.state === "recording") r.stop();
-        }, 3000);
+
+        r.start(isWebm ? 1000 : 500);
+        if (!isWebm) {
+          clipTimer.current = setTimeout(() => {
+            if (!clipTrigger.current && r.state === "recording") r.stop();
+          }, 3000);
+        }
       } catch {
         setError(
           "This browser could not start event clips. Disable clips or use another browser.",
@@ -132,6 +309,7 @@ export function useMonitor(
       }
     };
   }, [persist]);
+
   const attachVideo = useCallback((node: HTMLVideoElement | null) => {
     video.current = node;
     if (node && stream.current) {
@@ -143,6 +321,7 @@ export function useMonitor(
         );
     }
   }, []);
+
   const stop = useCallback(() => {
     generation.current++;
     referenceGeneration.current++;
@@ -158,40 +337,132 @@ export function useMonitor(
     if (video.current) video.current.srcObject = null;
     worker.current?.terminate();
     worker.current = null;
+    releaseWakeLock();
     setActive(false);
     setNotice("");
     setPaused(false);
     setLoading(false);
     setTracks([]);
     setFps(0);
+    setMotion(0);
     setRefs(0);
     setReferenceLoading(false);
     setTorch(false);
     setTorchSupported(false);
     setModel("Model loads when you start");
     setPhase("SEARCHING");
-    engine.current.reset();
+    setRulePhases({});
+    engines.current.clear();
     tracker.current = new Tracker();
-  }, []);
+  }, [releaseWakeLock]);
+
+  const captureFrameBlob = useCallback(
+    async (
+      rule: Rule,
+      matches: Track[],
+      allTracks: Track[],
+      annotate: boolean,
+      maxWidth?: number,
+      quality = 0.82,
+    ): Promise<Blob | undefined> => {
+      if (!video.current || !video.current.videoWidth) return undefined;
+      const v = video.current;
+      const scale = maxWidth ? Math.min(1, maxWidth / v.videoWidth) : 1;
+      const c = document.createElement("canvas");
+      c.width = Math.max(1, Math.round(v.videoWidth * scale));
+      c.height = Math.max(1, Math.round(v.videoHeight * scale));
+      const ctx = c.getContext("2d")!;
+      ctx.drawImage(v, 0, 0, c.width, c.height);
+      if (annotate) {
+        drawAnnotatedFrame(
+          ctx,
+          c.width,
+          c.height,
+          allTracks,
+          matches,
+          rule,
+          dimensions,
+          mirrored,
+        );
+      }
+      return await new Promise<Blob | undefined>((resolve) =>
+        c.toBlob((b) => resolve(b ?? undefined), "image/jpeg", quality),
+      );
+    },
+    [dimensions, mirrored],
+  );
+
   const emit = useCallback(
-    async (matches: Track[], kind: string) => {
+    async (rule: Rule, matches: Track[], kind: string, allTracks: Track[]) => {
       const session = generation.current;
       const config = settingsRef.current;
+      if (!config.armed) return;
       const event: LocalEvent = {
         id: crypto.randomUUID(),
+        ruleId: rule.id,
         at: Date.now(),
-        name: ruleRef.current.name,
+        name: rule.name,
         kind,
         count: matches.length,
         confidence: matches.length
           ? Math.max(...matches.map((t) => t.score))
           : 0,
         trackIds: matches.map((t) => t.id),
-        rule: { ...ruleRef.current },
+        rule: { ...rule },
         deliveries: { screen: "shown" },
       };
+
+      if (config.screenshots) {
+        event.screenshot = await captureFrameBlob(
+          rule,
+          matches,
+          allTracks,
+          config.annotatedScreenshots,
+        );
+      }
+
+      // Optional on-trigger Gemini Vision verification
+      if (rule.smartVerify || config.smartVerify) {
+        try {
+          const snap =
+            event.screenshot ??
+            (await captureFrameBlob(rule, matches, allTracks, false, 768, 0.78));
+          if (snap) {
+            const imageBase64 = await blobToBase64(snap);
+            const vr = await fetch("/api/verify", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                imageBase64,
+                mimeType: "image/jpeg",
+                ruleName: rule.name,
+                targetObject: rule.object,
+                semanticQuery: rule.semanticQuery,
+                count: event.count,
+              }),
+            });
+            if (vr.ok) {
+              const vdata = (await vr.json()) as {
+                verified: boolean;
+                verdict: "confirmed" | "uncertain" | "dismissed";
+                summary: string;
+              };
+              event.aiVerified = vdata.verified;
+              event.aiVerdict = vdata.verdict;
+              event.aiSummary = vdata.summary;
+            }
+          }
+        } catch {
+          // Keep local alert working if verification fails or is unconfigured
+        }
+      }
+
+      if (session !== generation.current) return;
+
+      const suppressedByAi = event.aiVerdict === "dismissed";
       setAlert(event);
-      if (config.sound)
+
+      if (!suppressedByAi && config.sound)
         try {
           await alarm(config);
           event.deliveries!.sound = "played";
@@ -199,9 +470,12 @@ export function useMonitor(
           event.deliveries!.sound = "blocked";
           setError("Sound was blocked. Click Test alert to enable audio.");
         }
-      if (config.notifications)
+      if (!suppressedByAi && config.notifications)
         try {
-          await browserAlert("Stillwatch · target detected", event.name);
+          await browserAlert(
+            `Stillwatch · ${event.name}`,
+            event.aiSummary ?? `${event.count} in view (${event.kind})`,
+          );
           event.deliveries!.browser = "shown";
         } catch {
           event.deliveries!.browser = "failed";
@@ -209,16 +483,9 @@ export function useMonitor(
             "Browser notification failed. Check permission in browser settings.",
           );
         }
-      if (config.screenshots && video.current) {
-        const c = document.createElement("canvas");
-        c.width = video.current.videoWidth;
-        c.height = video.current.videoHeight;
-        c.getContext("2d")!.drawImage(video.current, 0, 0);
-        event.screenshot = await new Promise<Blob | undefined>((resolve) =>
-          c.toBlob((b) => resolve(b ?? undefined), "image/jpeg", 0.8),
-        );
-      }
+
       if (
+        !suppressedByAi &&
         config.clips &&
         recorder.current?.state === "recording" &&
         !clipTrigger.current
@@ -229,12 +496,13 @@ export function useMonitor(
           if (recorder.current?.state === "recording") recorder.current.stop();
         }, config.clipSeconds * 1000);
       }
-      if (session !== generation.current) return;
+
       await persist(event, session);
-      const channels = (["email", "sms", "whatsapp"] as const).filter(
-        (c) => config[c],
-      );
-      if (channels.length) {
+
+      const channels = (
+        ["email", "sms", "whatsapp", "webhook"] as const
+      ).filter((c) => config[c]);
+      if (!suppressedByAi && channels.length) {
         try {
           const r = await fetch("/api/notify", {
             method: "POST",
@@ -244,6 +512,11 @@ export function useMonitor(
               name: event.name,
               count: event.count,
               channels,
+              summary: event.aiSummary?.slice(0, 280),
+              webhookUrl:
+                config.webhook && config.webhookUrl.trim()
+                  ? config.webhookUrl.trim()
+                  : undefined,
             }),
           });
           if (!r.ok) throw new Error("Notification request failed");
@@ -255,15 +528,45 @@ export function useMonitor(
         await persist(event, session);
       }
     },
-    [persist],
+    [captureFrameBlob, persist],
   );
+
+  const captureManualSnapshot = useCallback(async () => {
+    const primary = rulesRef.current[0];
+    if (!primary || !video.current) return;
+    const blob = await captureFrameBlob(
+      primary,
+      tracks,
+      tracks,
+      settingsRef.current.annotatedScreenshots,
+    );
+    if (!blob) return;
+    const ev: LocalEvent = {
+      id: crypto.randomUUID(),
+      ruleId: primary.id,
+      at: Date.now(),
+      name: `${primary.name} (snapshot)`,
+      kind: "manual",
+      count: tracks.filter((t) => !t.missing).length,
+      confidence: tracks.length ? Math.max(...tracks.map((t) => t.score)) : 0,
+      trackIds: tracks.map((t) => t.id),
+      rule: { ...primary },
+      screenshot: blob,
+      deliveries: { local: "saved" },
+    };
+    await persist(ev, generation.current);
+    setNotice("Snapshot saved to Event history.");
+  }, [captureFrameBlob, persist, tracks]);
+
   const start = useCallback(
     async (selected = device) => {
       stop();
       const token = ++generation.current;
+      const activeRules = rulesRef.current.filter((r) => r.enabled !== false);
+      const hasReferenceRule = activeRules.some((r) => r.reference);
       setError("");
       setNotice(
-        ruleRef.current.reference
+        hasReferenceRule && !activeRules.some((r) => r.subjectId)
           ? "Reference rule is waiting for photos. Add references again after each new camera session."
           : "",
       );
@@ -335,6 +638,8 @@ export function useMonitor(
         startedAt.current = Date.now();
         setElapsed(0);
         setModel("Preparing local inference…");
+        void acquireWakeLock();
+
         const w = new Worker(
           new URL("../workers/inference.worker.ts", import.meta.url),
         );
@@ -350,26 +655,34 @@ export function useMonitor(
             startBuffer.current();
           }
           if (m.type === "references") {
-            if (m.subjectId && m.subjectId !== ruleRef.current.subjectId)
-              return;
+            const matchesSubject = rulesRef.current.some(
+              (r) => r.subjectId === m.subjectId,
+            );
+            if (m.subjectId && !matchesSubject) return;
             if (m.subjectId) {
               ready.current = true;
+              const isCustom = rulesRef.current.some(
+                (r) => r.subjectId === m.subjectId && r.object === CUSTOM_OBJECT,
+              );
               setNotice(
-                m.lowDetail && ruleRef.current.object === "custom object"
+                m.lowDetail && isCustom
                   ? "This reference has little visual detail. Add photos showing the item’s markings, ports or texture for custom matching."
                   : "Named subject loaded. Matching runs locally on this device.",
               );
             }
             setRefs(m.count);
-            if (m.subjectId || !ruleRef.current.subjectId || ready.current)
+            if (
+              m.subjectId ||
+              !rulesRef.current.some((r) => r.subjectId) ||
+              ready.current
+            )
               setReferenceLoading(false);
           }
           if (m.type === "error") {
-            if (
-              m.scope === "subject" &&
-              m.subjectId !== ruleRef.current.subjectId
-            )
-              return;
+            const matchesSubject = rulesRef.current.some(
+              (r) => r.subjectId === m.subjectId,
+            );
+            if (m.scope === "subject" && !matchesSubject) return;
             if (m.scope === "subject") ready.current = true;
             busy.current = false;
             setReferenceLoading(false);
@@ -382,17 +695,53 @@ export function useMonitor(
           }
           if (m.type === "result") {
             busy.current = false;
+            if (typeof m.frameId === "number" && m.frameId < ruleEpoch.current) {
+              return;
+            }
             setLatency(m.ms);
+            if (typeof m.motion === "number") setMotion(m.motion);
             const now = Date.now();
             setFps(frameAt.current ? 1000 / (now - frameAt.current) : 0);
             frameAt.current = now;
             setDark(m.dark);
-            setDimensions({ width: m.width, height: m.height });
+            const dims = { width: m.width, height: m.height };
+            setDimensions(dims);
             const ts = tracker.current.update(m.detections, now);
             setTracks(ts);
-            const result = engine.current.update(ts, ruleRef.current, now);
-            setPhase(result.phase);
-            if (result.fire) void emit(result.matches, result.kind);
+
+            const currentRules = rulesRef.current;
+            const nextPhases: Record<string, Phase> = {};
+            const priority: Phase[] = [
+              "CONFIRMED",
+              "TRACKING",
+              "CANDIDATE",
+              "LOST",
+              "COOLDOWN",
+              "SEARCHING",
+              "SCHEDULED_OFF",
+            ];
+            let bestPhase: Phase = "SEARCHING";
+
+            currentRules.forEach((rule, idx) => {
+              const key = rule.id ?? `rule-${idx}`;
+              if (rule.enabled === false) {
+                nextPhases[key] = "SCHEDULED_OFF";
+                return;
+              }
+              let eng = engines.current.get(key);
+              if (!eng) {
+                eng = new RuleEngine();
+                engines.current.set(key, eng);
+              }
+              const res = eng.update(ts, rule, now, dims);
+              nextPhases[key] = res.phase;
+              if (priority.indexOf(res.phase) < priority.indexOf(bestPhase)) {
+                bestPhase = res.phase;
+              }
+              if (res.fire) void emit(rule, res.matches, res.kind, ts);
+            });
+            setRulePhases(nextPhases);
+            setPhase(bestPhase);
           }
         };
         w.onerror = () => {
@@ -401,7 +750,15 @@ export function useMonitor(
             "Inference worker failed. Reload and check that model files are accessible.",
           );
         };
-        w.postMessage({ type: "init", object: ruleRef.current.object });
+        const needsCoco =
+          activeRules.length === 0 ||
+          activeRules.some((r) => r.object !== CUSTOM_OBJECT);
+        w.postMessage({
+          type: "init",
+          object: activeRules[0]?.object ?? "person",
+          backend: settingsRef.current.backend,
+          needsCoco,
+        });
       } catch (e) {
         if (generation.current !== token) return;
         stop();
@@ -417,8 +774,9 @@ export function useMonitor(
         );
       }
     },
-    [device, stop, emit],
+    [device, stop, emit, acquireWakeLock],
   );
+
   useEffect(() => {
     let timer: ReturnType<typeof setTimeout>;
     let disposed = false;
@@ -442,13 +800,37 @@ export function useMonitor(
             resizeWidth: width,
             resizeHeight: Math.round((width * v.videoHeight) / v.videoWidth),
           });
+          const activeRules = rulesRef.current.filter((r) => r.enabled !== false);
+          const needsCustom = activeRules.some(
+            (r) => r.object === CUSTOM_OBJECT,
+          );
+          const needsCoco =
+            activeRules.length === 0 ||
+            activeRules.some((r) => r.object !== CUSTOM_OBJECT);
+          const refObjects = [
+            ...new Set(
+              activeRules
+                .filter((r) => r.reference && r.object !== CUSTOM_OBJECT)
+                .map((r) => r.object),
+            ),
+          ];
+          const minSim = activeRules.reduce(
+            (acc, r) => (r.reference ? Math.min(acc, r.similarity) : acc),
+            0.8,
+          );
+          const frameId = ++frameSeq.current;
           if (worker.current && running.current)
             worker.current.postMessage(
               {
                 type: "frame",
+                frameId,
                 bitmap,
-                object: ruleRef.current.object,
-                similarity: ruleRef.current.similarity,
+                object: activeRules[0]?.object ?? "person",
+                similarity: minSim,
+                needsCoco,
+                needsCustom,
+                refObjects,
+                motionGate: settingsRef.current.motionGate,
               },
               [bitmap],
             );
@@ -472,6 +854,7 @@ export function useMonitor(
       clearTimeout(timer);
     };
   }, [paused, latency]);
+
   useEffect(() => {
     const t = setInterval(() => {
       if (running.current)
@@ -482,6 +865,7 @@ export function useMonitor(
         document.hidden ? "Analysis paused while the page is hidden." : "",
       );
       if (document.hidden) setFps(0);
+      else if (running.current) void acquireWakeLock();
     };
     const network = () => setOnline(navigator.onLine);
     document.addEventListener("visibilitychange", visibility);
@@ -495,14 +879,40 @@ export function useMonitor(
       window.removeEventListener("offline", network);
       stop();
     };
-  }, [stop]);
+  }, [stop, acquireWakeLock]);
+
   useEffect(() => {
-    engine.current.reset();
-  }, [rule]);
+    ruleEpoch.current = frameSeq.current + 1;
+    engines.current.forEach((eng) => eng.reset());
+  }, [rules]);
+
+  useEffect(() => {
+    if (!active) return;
+    let canceled = false;
+    const timer = setTimeout(() => {
+      if (canceled) return;
+      if (settings.wakeLock) {
+        void acquireWakeLock().then(() => {
+          if (canceled) releaseWakeLock();
+        });
+      } else {
+        releaseWakeLock();
+      }
+    }, 0);
+    return () => {
+      canceled = true;
+      clearTimeout(timer);
+    };
+  }, [active, settings.wakeLock, acquireWakeLock, releaseWakeLock]);
+
+  const subjectRule = rules.find((r) => r.enabled !== false && r.subjectId);
+  const activeSubjectId = subjectRule?.subjectId;
+  const activeSubjectRev = subjectRule?.subjectRevision;
+
   useEffect(() => {
     if (!active || !model.startsWith("Local ·")) return;
     let canceled = false;
-    const selected = rule.subjectId;
+    const selected = activeSubjectId;
     const w = worker.current;
     if (!selected) {
       ready.current = true;
@@ -549,7 +959,8 @@ export function useMonitor(
       canceled = true;
       w?.postMessage({ type: "clear" });
     };
-  }, [active, model, rule.subjectId, rule.subjectRevision]);
+  }, [active, model, activeSubjectId, activeSubjectRev]);
+
   useEffect(() => {
     if (settings.clips) startBuffer.current();
     else {
@@ -558,6 +969,7 @@ export function useMonitor(
       if (recorder.current?.state === "recording") recorder.current.stop();
     }
   }, [settings.clips]);
+
   const addReference = async (file: File) => {
     if (!worker.current || !ready.current)
       throw new Error(
@@ -566,8 +978,6 @@ export function useMonitor(
     const referenceToken = referenceGeneration.current;
     const referenceWorker = worker.current;
     await validateReference(file);
-    // A paused camera can still have one in-flight frame. Let it finish rather
-    // than discarding the user's reference or racing the worker's busy guard.
     for (let waited = 0; busy.current && waited < 10000; waited += 50)
       await new Promise((resolve) => setTimeout(resolve, 50));
     if (busy.current)
@@ -593,11 +1003,13 @@ export function useMonitor(
     setReferenceLoading(true);
     worker.current.postMessage({ type: "reference", bitmap }, [bitmap]);
   };
+
   const clearReferences = () => {
     referenceGeneration.current++;
     worker.current?.postMessage({ type: "clear" });
     setRefs(0);
   };
+
   const toggleTorch = async () => {
     try {
       await stream.current?.getVideoTracks()[0].applyConstraints({
@@ -608,6 +1020,7 @@ export function useMonitor(
       setError("Torch is unavailable on this camera.");
     }
   };
+
   return {
     video,
     attachVideo,
@@ -623,8 +1036,10 @@ export function useMonitor(
     setDevice,
     tracks,
     phase,
+    rulePhases,
     fps,
     latency,
+    motion,
     dimensions,
     dark,
     refs,
@@ -633,6 +1048,7 @@ export function useMonitor(
     setMirrored,
     torch,
     torchSupported,
+    wakeLockActive,
     paused,
     setPaused,
     online,
@@ -644,5 +1060,6 @@ export function useMonitor(
     addReference,
     clearReferences,
     toggleTorch,
+    captureManualSnapshot,
   };
 }

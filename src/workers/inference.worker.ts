@@ -3,14 +3,15 @@ import * as tf from "@tensorflow/tfjs";
 import { setWasmPaths } from "@tensorflow/tfjs-backend-wasm";
 import * as coco from "@tensorflow-models/coco-ssd";
 import * as mobile from "@tensorflow-models/mobilenet";
-import { classifyColor, type Detection, type Color } from "../lib/vision";
+import { classifyColor, iou, type Box, type Color, type Detection } from "../lib/vision";
 import {
   CUSTOM_OBJECT,
-  describeRegion,
+  computeMotion,
   customProposals,
+  describeRegion,
   type Appearance,
 } from "../lib/custom-match";
-import { iou, type Box } from "../lib/vision";
+
 let detector: coco.ObjectDetection | undefined;
 let embedder: mobile.MobileNet | undefined;
 let references: Float32Array[] = [];
@@ -19,13 +20,19 @@ let previousCustom: Box[] = [];
 let lastCustomAt = 0;
 let referenceVersion = 0;
 let busy = false;
+let prevGray: Uint8Array | undefined;
+let hadDetections = false;
+let idleSkipped = 0;
+
 type SubjectMessage = {
   type: "subject";
   subjectId: string;
   bitmaps: ImageBitmap[];
 };
 let pendingSubject: SubjectMessage | undefined;
+
 const send = (data: object) => self.postMessage(data);
+
 function pixels(bitmap: ImageBitmap) {
   const c = new OffscreenCanvas(bitmap.width, bitmap.height);
   const ctx = c.getContext("2d", { willReadFrequently: true })!;
@@ -37,6 +44,7 @@ function pixels(bitmap: ImageBitmap) {
     tensor: tf.browser.fromPixels(c as unknown as HTMLCanvasElement),
   };
 }
+
 async function embedding(t: tf.Tensor3D) {
   // The documented direct graph avoids TF Hub's expiring Kaggle redirects.
   embedder ??= await mobile.load({
@@ -51,6 +59,7 @@ async function embedding(t: tf.Tensor3D) {
   out.dispose();
   return data;
 }
+
 function similarity(a: Float32Array, b: Float32Array) {
   let dot = 0,
     x = 0,
@@ -62,26 +71,49 @@ function similarity(a: Float32Array, b: Float32Array) {
   }
   return dot / Math.sqrt(x * y || 1);
 }
-async function init(object?: string) {
-  send({ type: "status", message: "Preparing local inference…" });
+
+async function selectBackend(preferred: string) {
   setWasmPaths("/wasm/");
   tf.env().set("WASM_HAS_MULTITHREAD_SUPPORT", false);
-  try {
-    await tf.setBackend("wasm");
-    await tf.ready();
-  } catch {
-    await tf.setBackend("cpu");
-    await tf.ready();
+  const order =
+    preferred === "webgl"
+      ? ["webgl", "wasm", "cpu"]
+      : preferred === "wasm"
+        ? ["wasm", "cpu"]
+        : preferred === "cpu"
+          ? ["cpu"]
+          : ["webgl", "wasm", "cpu"];
+  for (const name of order) {
+    try {
+      const ok = await tf.setBackend(name);
+      if (!ok) continue;
+      await tf.ready();
+      return tf.getBackend();
+    } catch {
+      // Try next backend
+    }
   }
-  if (object !== CUSTOM_OBJECT) {
+  await tf.setBackend("cpu");
+  await tf.ready();
+  return tf.getBackend();
+}
+
+async function init(object?: string, preferredBackend = "auto", needsCoco = true) {
+  send({ type: "status", message: "Preparing local inference…" });
+  prevGray = undefined;
+  hadDetections = false;
+  idleSkipped = 0;
+  const backend = await selectBackend(preferredBackend);
+  if (needsCoco || object !== CUSTOM_OBJECT) {
     send({
       type: "status",
       message: "Downloading object model · first use may take a moment",
     });
-    detector = await coco.load({ base: "lite_mobilenet_v2" });
+    detector ??= await coco.load({ base: "lite_mobilenet_v2" });
   }
-  send({ type: "ready", backend: tf.getBackend() });
+  send({ type: "ready", backend });
 }
+
 const handleMessage = async (e: MessageEvent) => {
   const m = e.data;
   if (m.type === "clear") {
@@ -105,7 +137,8 @@ const handleMessage = async (e: MessageEvent) => {
   }
   busy = true;
   try {
-    if (m.type === "init") await init(m.object);
+    if (m.type === "init")
+      await init(m.object, m.backend, m.needsCoco !== false);
     if (m.type === "subject") {
       const version = referenceVersion;
       const values: Float32Array[] = [];
@@ -168,25 +201,66 @@ const handleMessage = async (e: MessageEvent) => {
       const start = performance.now();
       const { tensor, ctx } = pixels(m.bitmap);
       try {
-        const custom = m.object === CUSTOM_OBJECT;
-        const predictions = custom
-          ? []
-          : await (detector ??= await coco.load({
+        const image = ctx.getImageData(
+          0,
+          0,
+          ctx.canvas.width,
+          ctx.canvas.height,
+        );
+        const motion = computeMotion(image, prevGray);
+        const hasPrev = Boolean(prevGray);
+        prevGray = motion.gray;
+
+        const light = ctx.getImageData(
+          0,
+          0,
+          Math.min(32, ctx.canvas.width),
+          Math.min(32, ctx.canvas.height),
+        ).data;
+        let brightness = 0;
+        for (let i = 0; i < light.length; i += 4)
+          brightness += (light[i] + light[i + 1] + light[i + 2]) / 3;
+        const dark = brightness / (light.length / 4) < 35;
+
+        if (
+          m.motionGate &&
+          hasPrev &&
+          motion.percent < 1.5 &&
+          !hadDetections &&
+          idleSkipped < 4
+        ) {
+          idleSkipped++;
+          send({
+            type: "result",
+            frameId: m.frameId,
+            detections: [],
+            ms: performance.now() - start,
+            width: tensor.shape[1],
+            height: tensor.shape[0],
+            dark,
+            motion: motion.percent,
+            skipped: true,
+          });
+          return;
+        }
+        idleSkipped = 0;
+
+        const needsCustom = Boolean(m.needsCustom) || m.object === CUSTOM_OBJECT;
+        const needsCoco = m.needsCoco !== false || m.object !== CUSTOM_OBJECT;
+        const predictions = needsCoco
+          ? await (detector ??= await coco.load({
               base: "lite_mobilenet_v2",
-            })).detect(tensor, 25, 0.25);
+            })).detect(tensor, 25, 0.25)
+          : [];
         const detections: Detection[] = [];
-        if (custom && references.length) {
+
+        if (needsCustom && references.length) {
           const version = referenceVersion;
-          const image = ctx.getImageData(
-            0,
-            0,
-            ctx.canvas.width,
-            ctx.canvas.height,
-          );
           const proposals = customProposals(
             image,
             referenceAppearances,
             previousCustom,
+            motion.boxes,
           );
           const found: Detection[] = [];
           for (const proposal of proposals) {
@@ -253,6 +327,13 @@ const handleMessage = async (e: MessageEvent) => {
           } else if (performance.now() - lastCustomAt > 4000)
             previousCustom = [];
         }
+
+        const refObjects: string[] = Array.isArray(m.refObjects)
+          ? m.refObjects
+          : m.object
+            ? [m.object]
+            : [];
+
         for (const p of predictions) {
           const [x, y, w, h] = p.bbox;
           const sx = Math.max(0, Math.floor(x + w * 0.2)),
@@ -276,7 +357,7 @@ const handleMessage = async (e: MessageEvent) => {
               (a, b) => b[1]! - a[1]!,
             )[0]?.[0] as Color) ?? "gray";
           let match: number | undefined;
-          if (references.length && p.class === m.object) {
+          if (references.length && refObjects.includes(p.class)) {
             const crop = tf.tidy(
               () =>
                 tf.image
@@ -310,15 +391,7 @@ const handleMessage = async (e: MessageEvent) => {
             similarity: match,
           });
         }
-        const light = ctx.getImageData(
-          0,
-          0,
-          Math.min(32, ctx.canvas.width),
-          Math.min(32, ctx.canvas.height),
-        ).data;
-        let brightness = 0;
-        for (let i = 0; i < light.length; i += 4)
-          brightness += (light[i] + light[i + 1] + light[i + 2]) / 3;
+        hadDetections = detections.length > 0;
         send({
           type: "result",
           frameId: m.frameId,
@@ -326,7 +399,8 @@ const handleMessage = async (e: MessageEvent) => {
           ms: performance.now() - start,
           width: tensor.shape[1],
           height: tensor.shape[0],
-          dark: brightness / (light.length / 4) < 35,
+          dark,
+          motion: motion.percent,
         });
       } finally {
         tensor.dispose();
