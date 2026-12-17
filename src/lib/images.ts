@@ -79,3 +79,41 @@ export async function validateReference(file: File) {
     );
   return { width, height };
 }
+
+export type NormalizedCrop = { x: number; y: number; w: number; h: number };
+
+/** Crop (normalized 0..1) and scale a photo blob to <=512px JPEG for subject storage. */
+export async function cropBlobToReference(
+  source: Blob,
+  crop?: NormalizedCrop | null,
+  maxSide = 512,
+): Promise<Blob> {
+  const original = await createImageBitmap(source);
+  try {
+    const sx = crop
+      ? Math.max(0, Math.min(original.width - 1, Math.round(crop.x * original.width)))
+      : 0;
+    const sy = crop
+      ? Math.max(0, Math.min(original.height - 1, Math.round(crop.y * original.height)))
+      : 0;
+    const sw = crop
+      ? Math.max(16, Math.min(original.width - sx, Math.round(crop.w * original.width)))
+      : original.width;
+    const sh = crop
+      ? Math.max(16, Math.min(original.height - sy, Math.round(crop.h * original.height)))
+      : original.height;
+
+    const scale = Math.min(1, maxSide / Math.max(sw, sh));
+    const c = document.createElement("canvas");
+    c.width = Math.max(1, Math.round(sw * scale));
+    c.height = Math.max(1, Math.round(sh * scale));
+    c.getContext("2d")!.drawImage(original, sx, sy, sw, sh, 0, 0, c.width, c.height);
+    const blob = await new Promise<Blob | null>((r) =>
+      c.toBlob(r, "image/jpeg", 0.86),
+    );
+    if (!blob) throw new Error("Photo could not be processed.");
+    return blob;
+  } finally {
+    original.close();
+  }
+}

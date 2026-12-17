@@ -3287,3 +3287,126 @@ input::placeholder {
   font-size: 11px;
   color: #6b8074;
 }
+.subject-source-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 12px;
+}
+@media (max-width: 640px) {
+  .subject-source-grid {
+    grid-template-columns: 1fr;
+  }
+}
+.camera-capture-box {
+  width: 100%;
+  text-align: center;
+  border: 1px dashed #c8d7c6;
+  border-radius: 8px;
+}
+.camera-capture-box:hover:not(:disabled) {
+  border-color: var(--green);
+  background: #f5f9f4;
+}
+.subject-cam-panel {
+  margin-top: 14px;
+  padding: 14px;
+  border: 1px solid #d9e3d7;
+  border-radius: 9px;
+  background: #fff;
+  display: grid;
+  gap: 12px;
+}
+.subject-cam-stage {
+  position: relative;
+  border-radius: 8px;
+  overflow: hidden;
+  background: #14221d;
+  aspect-ratio: 4/3;
+  max-height: 280px;
+  margin: 0 auto;
+  width: 100%;
+}
+.subject-cam-stage video {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+.subject-cam-loading {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  background: #14221d99;
+  color: #fff;
+  font-weight: 500;
+}
+.subject-cam-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+.frame-cropper {
+  display: grid;
+  gap: 10px;
+}
+.crop-chips {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.crop-hint {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  color: #54665b;
+  margin-right: 4px;
+}
+.crop-stage {
+  position: relative;
+  width: 100%;
+  max-height: 360px;
+  margin: 0 auto;
+  overflow: hidden;
+  border-radius: 8px;
+  border: 1px solid #d3ddd4;
+  background: #14221d;
+  cursor: crosshair;
+  touch-action: none;
+  user-select: none;
+}
+.crop-image {
+  width: 100%;
+  height: 100%;
+  object-fit: fill;
+  display: block;
+  pointer-events: none;
+}
+.crop-rect {
+  position: absolute;
+  border: 2px solid #5ee29d;
+  box-shadow: 0 0 0 9999px rgba(13, 25, 20, 0.5);
+  border-radius: 3px;
+  pointer-events: none;
+}
+.capture-header-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 10px;
+}
+.capture-mode-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 14px 0 8px;
+}
+.capture-fields {
+  margin-top: 8px;
+  display: grid;
+  gap: 10px;
+}

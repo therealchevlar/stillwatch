@@ -6,7 +6,7 @@ export type InferenceBackend = "auto" | "webgl" | "wasm" | "cpu";
 export type Settings = {
   sound: boolean;
   volume: number;
-  tone: "bell" | "pulse" | "chime";
+  tone: "bell" | "pulse" | "chime" | "siren" | "klaxon" | "intruder";
   notifications: boolean;
   screenshots: boolean;
   annotatedScreenshots: boolean;

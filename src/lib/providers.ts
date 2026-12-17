@@ -246,7 +246,32 @@ export class WebhookProvider implements NotificationProvider {
     if (!targetUrl || !validWebhookUrl(targetUrl)) {
       throw new Error("Invalid webhook destination");
     }
-    const headline = `Stillwatch alert · ${job.name} (${job.count} in view)${job.summary ? ` — ${job.summary}` : ""}`;
+    const parsed = new URL(targetUrl);
+    const isNtfy =
+      parsed.hostname === "ntfy.sh" || parsed.hostname.startsWith("ntfy.");
+    const summaryText = job.summary ? ` — ${job.summary}` : "";
+    const headline = `Stillwatch alert · ${job.name} (${job.count} in view)${summaryText}`;
+
+    if (isNtfy) {
+      const cleanTitle = `Stillwatch: ${job.name}`.replace(/[\r\n]/g, " ");
+      const body = `${job.count} in view${summaryText}\nCheck your Stillwatch monitor.`;
+      await request(
+        targetUrl,
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "text/plain; charset=utf-8",
+            Title: cleanTitle,
+            Priority: "urgent",
+            Tags: "rotating_light,camera",
+          },
+          body,
+        },
+        true,
+      );
+      return "accepted" as const;
+    }
+
     await request(
       targetUrl,
       {

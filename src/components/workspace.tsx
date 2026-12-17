@@ -35,6 +35,7 @@ import {
   Pause,
   Play,
   Plus,
+  RefreshCw,
   ScanLine,
   Search,
   Settings2,
@@ -79,16 +80,23 @@ import {
   events,
   getSubject,
   preferences,
+  saveSubject,
   saveWorkspacePreferences,
   storageStats,
+  subjects as loadSubjects,
   type InferenceBackend,
   type LocalEvent,
   type Settings,
   type Subject,
 } from "@/lib/store";
-import { alarm, browserAlert, unlockAudio } from "@/lib/alerts";
+import { cropBlobToReference, type NormalizedCrop } from "@/lib/images";
+import { alarm, browserAlert, stopAlarm, unlockAudio } from "@/lib/alerts";
 import { useMonitor } from "./use-monitor";
-import SubjectLibrary, { SubjectPhoto } from "./subjects";
+import SubjectLibrary, {
+  FrameCropper,
+  SubjectPhoto,
+  type LiveFrameSnapshot,
+} from "./subjects";
 
 type Tab = "monitor" | "events" | "alerts" | "settings" | "privacy";
 type DrawMode = "none" | "include" | "exclude" | "tripwire";
@@ -214,6 +222,8 @@ export default function Workspace() {
     [draftPoints, setDraftPoints] = useState<Point[]>([]),
     [nightMode, setNightMode] = useState(false),
     [clipModal, setClipModal] = useState<LocalEvent | null>(null),
+    [captureFrame, setCaptureFrame] = useState<LiveFrameSnapshot | null>(null),
+    [savedSubjects, setSavedSubjects] = useState<Subject[]>([]),
     [eventSearch, setEventSearch] = useState(""),
     [eventFilter, setEventFilter] = useState("all"),
     [mediaOnly, setMediaOnly] = useState(false),
@@ -275,6 +285,19 @@ export default function Workspace() {
     setToast(
       `${s.name} selected. ${m.active ? "Loading reference photos…" : "Start monitoring to track this subject."}`,
     );
+  };
+
+  const openCameraSubjectCapture = async () => {
+    const [frame, list] = await Promise.all([
+      m.captureLiveFrame(),
+      loadSubjects(),
+    ]);
+    if (!frame) {
+      setToast("Wait for the live camera image before capturing a subject.");
+      return;
+    }
+    setSavedSubjects(list);
+    setCaptureFrame(frame);
   };
 
   const update = <K extends keyof Settings>(key: K, value: Settings[K]) =>
@@ -713,7 +736,13 @@ export default function Workspace() {
                   {m.alert.aiSummary ? ` — ${m.alert.aiSummary}` : ""}
                 </p>
               </div>
-              <button className="button" onClick={() => m.setAlert(null)}>
+              <button
+                className="button"
+                onClick={() => {
+                  stopAlarm();
+                  m.setAlert(null);
+                }}
+              >
                 Dismiss
               </button>
             </div>
@@ -945,6 +974,13 @@ export default function Workspace() {
                                 <Camera size={16} />
                               </button>
                               <button
+                                aria-label="Capture subject from camera"
+                                title="Save object or person to a subject"
+                                onClick={() => void openCameraSubjectCapture()}
+                              >
+                                <ImagePlus size={16} />
+                              </button>
+                              <button
                                 aria-label={
                                   m.paused
                                     ? "Resume analysis"
@@ -1107,6 +1143,13 @@ export default function Workspace() {
                             }}
                           >
                             Tripwire
+                          </button>
+                          <button
+                            className="cal-chip"
+                            onClick={() => void openCameraSubjectCapture()}
+                          >
+                            <ImagePlus size={13} />
+                            Add subject photo
                           </button>
                           {(rule.zones?.length || rule.tripwire) && (
                             <button
@@ -1745,6 +1788,11 @@ export default function Workspace() {
                     <option value="bell">Soft bell</option>
                     <option value="chime">Three-note chime</option>
                     <option value="pulse">Pulse</option>
+                    <option value="siren">Burglar siren (wailing)</option>
+                    <option value="klaxon">Security klaxon (loud horn)</option>
+                    <option value="intruder">
+                      Thief caught! (Siren + spoken alert)
+                    </option>
                   </select>
                 </label>
                 <label className="field">
@@ -1775,13 +1823,22 @@ export default function Workspace() {
                   disabled={!aiAvailable}
                   onChange={(v) => update("smartVerify", v)}
                 />
-                <button
-                  className="button secondary"
-                  onClick={() => void testAlert()}
-                >
-                  <Volume2 size={16} />
-                  Test on-device alert
-                </button>
+                <div className="button-row">
+                  <button
+                    className="button secondary"
+                    onClick={() => void testAlert()}
+                  >
+                    <Volume2 size={16} />
+                    Test on-device alert
+                  </button>
+                  <button
+                    className="button secondary"
+                    onClick={() => stopAlarm()}
+                  >
+                    <VolumeX size={16} />
+                    Stop sound
+                  </button>
+                </div>
                 <div className="inline-note">
                   On-screen alerts are always enabled while this page is open.
                 </div>
@@ -1850,55 +1907,83 @@ export default function Workspace() {
                 ))}
                 <div className="provider-row">
                   <Toggle
-                    label="Webhook (Discord / Slack / ntfy / JSON)"
+                    label="Phone push & webhook (ntfy / Discord / Slack / JSON)"
                     description={
                       providers.webhook
                         ? "Server webhook configured"
-                        : "Enter an HTTPS webhook URL below or configure WEBHOOK_URL on server"
+                        : "Get instant phone alerts with the free ntfy app, or paste any HTTPS Discord/Slack webhook URL."
                     }
                     checked={settings.webhook}
                     disabled={!providers.webhook && !settings.webhookUrl.trim()}
                     onChange={(v) => update("webhook", v)}
                   />
                   <label className="field">
-                    HTTPS Webhook URL (optional)
+                    Phone push (ntfy.sh) or HTTPS Webhook URL
                     <input
                       type="url"
                       value={settings.webhookUrl}
                       onChange={(e) => update("webhookUrl", e.target.value)}
-                      placeholder="https://discord.com/api/webhooks/..."
+                      placeholder="https://ntfy.sh/stillwatch-myroom-9482"
                     />
                   </label>
-                  {(providers.webhook || settings.webhookUrl.trim()) && (
+                  <div className="button-row" style={{ marginTop: 6 }}>
                     <button
+                      type="button"
                       className="text-button"
-                      onClick={async () => {
-                        try {
-                          const r = await fetch("/api/notify", {
-                            method: "POST",
-                            headers: { "Content-Type": "application/json" },
-                            body: JSON.stringify({
-                              id: crypto.randomUUID(),
-                              name: "Test webhook",
-                              count: 1,
-                              channels: ["webhook"],
-                              webhookUrl: settings.webhookUrl.trim() || undefined,
-                            }),
-                          });
-                          const d = await r.json();
-                          setToast(
-                            r.ok
-                              ? `webhook: ${d.statuses.webhook}`
-                              : (d.error ?? "Webhook test failed"),
-                          );
-                        } catch {
-                          setToast("Webhook test failed. Check the URL.");
-                        }
+                      onClick={() => {
+                        const slug = `stillwatch-${crypto.randomUUID().slice(0, 8)}`;
+                        const url = `https://ntfy.sh/${slug}`;
+                        setSettings((s) => ({
+                          ...s,
+                          webhookUrl: url,
+                          webhook: true,
+                        }));
+                        setToast(
+                          `Topic ready: subscribe to "${slug}" in the ntfy phone app, then click Test webhook.`,
+                        );
                       }}
                     >
-                      <Webhook size={13} /> Test webhook
+                      <Smartphone size={13} /> Generate ntfy phone topic
                     </button>
-                  )}
+                    {(providers.webhook || settings.webhookUrl.trim()) && (
+                      <button
+                        type="button"
+                        className="text-button"
+                        onClick={async () => {
+                          try {
+                            const r = await fetch("/api/notify", {
+                              method: "POST",
+                              headers: { "Content-Type": "application/json" },
+                              body: JSON.stringify({
+                                id: crypto.randomUUID(),
+                                name: "Test webhook",
+                                count: 1,
+                                channels: ["webhook"],
+                                webhookUrl:
+                                  settings.webhookUrl.trim() || undefined,
+                              }),
+                            });
+                            const d = await r.json();
+                            setToast(
+                              r.ok
+                                ? `webhook: ${d.statuses.webhook}`
+                                : (d.error ?? "Webhook test failed"),
+                            );
+                          } catch {
+                            setToast("Webhook test failed. Check the URL.");
+                          }
+                        }}
+                      >
+                        <Webhook size={13} /> Test webhook
+                      </button>
+                    )}
+                  </div>
+                  <div className="inline-note">
+                    Phone tip: Install the free <strong>ntfy</strong> app
+                    (iPhone/Android), subscribe to your private topic name (e.g.{" "}
+                    <code>stillwatch-home-xxxx</code>), and click{" "}
+                    <strong>Test webhook</strong>.
+                  </div>
                 </div>
                 <a className="text-button" href="/guide#providers">
                   Provider setup instructions <ArrowUpRight size={14} />
@@ -2216,6 +2301,10 @@ export default function Workspace() {
           <SubjectLibrary
             selectedId={rule.subjectId}
             onSelect={chooseSubject}
+            liveActive={m.active}
+            liveDeviceId={m.device}
+            captureLiveFrame={m.captureLiveFrame}
+            getLiveStream={m.getLiveStream}
             onDelete={(id) => {
               const affected = rules.some((r) => r.subjectId === id);
               if (affected) {
@@ -2344,6 +2433,50 @@ export default function Workspace() {
           </div>
         </Modal>
       )}
+      {captureFrame && (
+        <CaptureSubjectModal
+          initialFrame={captureFrame}
+          existingSubjects={savedSubjects}
+          activeSubjectId={rule.subjectId}
+          onRefreshFrame={m.captureLiveFrame}
+          onSaved={(saved, useNow) => {
+            setCaptureFrame(null);
+            setRules((prev) =>
+              prev.map((r, idx) => {
+                if (useNow && idx === safeIndex) {
+                  return {
+                    ...r,
+                    name: saved.name,
+                    object: saved.object,
+                    subjectId: saved.id,
+                    subjectRevision: Date.now(),
+                    reference: true,
+                    color: "any",
+                    minCount: 1,
+                    maxCount: 100,
+                  };
+                }
+                if (r.subjectId === saved.id) {
+                  return {
+                    ...r,
+                    name: saved.name,
+                    object: saved.object,
+                    subjectRevision: Date.now(),
+                  };
+                }
+                return r;
+              }),
+            );
+            if (useNow || rule.subjectId === saved.id) {
+              setSelectedSubject(saved);
+            }
+            setToast(
+              `Saved live camera photo to "${saved.name}" (${saved.photos.length}/5).`,
+            );
+          }}
+          onClose={() => setCaptureFrame(null)}
+        />
+      )}
       {toast && (
         <div className="toast" role="status">
           <CircleHelp size={17} />
@@ -2392,6 +2525,228 @@ function ClipPreviewModal({
           {event.aiSummary ? ` — ${event.aiSummary}` : ""}
         </p>
       </div>
+    </Modal>
+  );
+}
+
+function CaptureSubjectModal({
+  initialFrame,
+  existingSubjects,
+  activeSubjectId,
+  onRefreshFrame,
+  onSaved,
+  onClose,
+}: {
+  initialFrame: LiveFrameSnapshot;
+  existingSubjects: Subject[];
+  activeSubjectId?: string;
+  onRefreshFrame: () => Promise<LiveFrameSnapshot | null>;
+  onSaved: (subject: Subject, useNow: boolean) => void;
+  onClose: () => void;
+}) {
+  const availableExisting = existingSubjects.filter((s) => s.photos.length < 5);
+  const defaultExistingId =
+    availableExisting.find((s) => s.id === activeSubjectId)?.id ??
+    availableExisting[0]?.id ??
+    "";
+
+  const [frame, setFrame] = useState<LiveFrameSnapshot>(initialFrame);
+  const [crop, setCrop] = useState<NormalizedCrop | null>(null);
+  const [mode, setMode] = useState<"new" | "existing">(
+    defaultExistingId ? "existing" : "new",
+  );
+  const [targetId, setTargetId] = useState(defaultExistingId);
+  const [name, setName] = useState("");
+  const [object, setObject] = useState("custom object");
+  const [consent, setConsent] = useState(false);
+  const [useNow, setUseNow] = useState(true);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+
+  const handleSave = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError("");
+    setBusy(true);
+    try {
+      const refBlob = await cropBlobToReference(frame.blob, crop, 512);
+      if (mode === "existing") {
+        const existing = existingSubjects.find((s) => s.id === targetId);
+        if (!existing) throw new Error("Choose a saved subject.");
+        if (existing.photos.length >= 5)
+          throw new Error("This subject already has five photos.");
+        const updated: Subject = {
+          ...existing,
+          photos: [...existing.photos, refBlob],
+          consentedAt: Date.now(),
+        };
+        await saveSubject(updated);
+        onSaved(updated, useNow);
+      } else {
+        if (!name.trim()) throw new Error("Enter a name for this subject.");
+        if (!consent)
+          throw new Error("Confirm permission before saving this subject.");
+        const created: Subject = {
+          id: crypto.randomUUID(),
+          name: name.trim(),
+          object,
+          photos: [refBlob],
+          consentedAt: Date.now(),
+          createdAt: Date.now(),
+        };
+        await saveSubject(created);
+        onSaved(created, useNow);
+      }
+    } catch (ex) {
+      setError((ex as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <Modal title="Capture subject from camera" onClose={onClose} wide>
+      <form className="modal-body" onSubmit={handleSave}>
+        <div className="capture-header-row">
+          <p className="muted">
+            Drag to crop closely around the person or object, or pick a detected
+            box below.
+          </p>
+          <button
+            type="button"
+            className="button secondary"
+            disabled={busy}
+            onClick={async () => {
+              const fresh = await onRefreshFrame();
+              if (fresh) {
+                setFrame(fresh);
+                setCrop(null);
+              }
+            }}
+          >
+            <RefreshCw size={14} /> Refresh frame
+          </button>
+        </div>
+        <FrameCropper frame={frame} crop={crop} onChange={setCrop} />
+
+        {availableExisting.length > 0 && (
+          <div className="capture-mode-tabs">
+            <button
+              type="button"
+              className={`cal-chip ${mode === "existing" ? "active" : ""}`}
+              onClick={() => setMode("existing")}
+            >
+              Add to existing subject ({availableExisting.length})
+            </button>
+            <button
+              type="button"
+              className={`cal-chip ${mode === "new" ? "active" : ""}`}
+              onClick={() => setMode("new")}
+            >
+              Create new subject
+            </button>
+          </div>
+        )}
+
+        {mode === "existing" && availableExisting.length > 0 ? (
+          <div className="capture-fields">
+            <label className="field">
+              Choose subject
+              <select
+                value={targetId}
+                onChange={(e) => setTargetId(e.target.value)}
+              >
+                {availableExisting.map((s) => (
+                  <option key={s.id} value={s.id}>
+                    {s.name} ({categoryLabel(s.object)} · {s.photos.length}/5
+                    photos)
+                  </option>
+                ))}
+              </select>
+            </label>
+          </div>
+        ) : (
+          <div className="capture-fields">
+            <div className="form-grid">
+              <label className="field">
+                Subject name
+                <input
+                  required
+                  maxLength={60}
+                  value={name}
+                  onChange={(e) => setName(e.target.value)}
+                  placeholder="e.g. My power bank, Front door package"
+                />
+              </label>
+              <label className="field">
+                Subject category
+                <select
+                  value={object}
+                  onChange={(e) => setObject(e.target.value)}
+                >
+                  {subjectCategories.map((c) => (
+                    <option key={c} value={c}>
+                      {categoryLabel(c)}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            </div>
+            <label className="consent">
+              <input
+                type="checkbox"
+                checked={consent}
+                onChange={(e) => setConsent(e.target.checked)}
+              />
+              <span>
+                I have permission to capture and monitor this subject on this
+                device.
+              </span>
+            </label>
+          </div>
+        )}
+
+        <label className="consent" style={{ marginTop: 10 }}>
+          <input
+            type="checkbox"
+            checked={useNow}
+            onChange={(e) => setUseNow(e.target.checked)}
+          />
+          <span>Use this subject on the active monitoring rule right away</span>
+        </label>
+
+        {error && (
+          <div className="message error" role="alert">
+            {error}
+          </div>
+        )}
+
+        <div className="button-row" style={{ marginTop: 16 }}>
+          <button
+            type="button"
+            className="button secondary"
+            onClick={onClose}
+            disabled={busy}
+          >
+            Cancel
+          </button>
+          <button
+            type="submit"
+            className="button"
+            disabled={
+              busy ||
+              (mode === "new" && (!name.trim() || !consent)) ||
+              (mode === "existing" && !targetId)
+            }
+          >
+            <Check size={15} />
+            {busy
+              ? "Saving…"
+              : crop
+                ? "Save cropped photo to subject"
+                : "Save photo to subject"}
+          </button>
+        </div>
+      </form>
     </Modal>
   );
 }

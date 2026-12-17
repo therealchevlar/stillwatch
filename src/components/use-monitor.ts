@@ -392,6 +392,43 @@ export function useMonitor(
     [dimensions, mirrored],
   );
 
+  const captureLiveFrame = useCallback(async () => {
+    const v = video.current;
+    if (!v || !v.videoWidth || !v.videoHeight) return null;
+    const c = document.createElement("canvas");
+    c.width = v.videoWidth;
+    c.height = v.videoHeight;
+    const ctx = c.getContext("2d")!;
+    if (mirrored) {
+      ctx.translate(c.width, 0);
+      ctx.scale(-1, 1);
+    }
+    ctx.drawImage(v, 0, 0, c.width, c.height);
+    const blob = await new Promise<Blob | null>((resolve) =>
+      c.toBlob(resolve, "image/jpeg", 0.9),
+    );
+    if (!blob) return null;
+    const mappedTracks = tracks
+      .filter((t) => !t.missing)
+      .map((t) => {
+        const [bx, by, bw, bh] = t.bbox;
+        const x = mirrored ? c.width - bx - bw : bx;
+        return {
+          ...t,
+          bbox: [x, by, bw, bh] as [number, number, number, number],
+        };
+      });
+    return {
+      blob,
+      width: c.width,
+      height: c.height,
+      mirrored,
+      tracks: mappedTracks,
+    };
+  }, [mirrored, tracks]);
+
+  const getLiveStream = useCallback(() => stream.current, []);
+
   const emit = useCallback(
     async (rule: Rule, matches: Track[], kind: string, allTracks: Track[]) => {
       const session = generation.current;
@@ -464,7 +501,7 @@ export function useMonitor(
 
       if (!suppressedByAi && config.sound)
         try {
-          await alarm(config);
+          await alarm(config, rule.name);
           event.deliveries!.sound = "played";
         } catch {
           event.deliveries!.sound = "blocked";
@@ -1061,5 +1098,7 @@ export function useMonitor(
     clearReferences,
     toggleTorch,
     captureManualSnapshot,
+    captureLiveFrame,
+    getLiveStream,
   };
 }
